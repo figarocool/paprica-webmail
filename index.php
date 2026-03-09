@@ -138,8 +138,12 @@ try {
                 if ($messageId <= 0) {
                     throw new InvalidArgumentException('Messaggio non valido');
                 }
+                $senderEmail = $db->getMessageSenderEmailForUser($messageId, $userId);
                 if (!$db->moveMessageToSpamForUser($messageId, $userId)) {
                     throw new RuntimeException('Spostamento in Spam non riuscito');
+                }
+                if ($senderEmail !== '') {
+                    $db->addSenderToBlacklist($userId, $senderEmail);
                 }
                 $redirectParams['mailbox_success'] = 'moved_spam';
             } elseif ($mailboxAction === 'move_to_trash') {
@@ -1241,7 +1245,7 @@ try {
                 <div class="alert alert-error">Errore invio: <?= htmlspecialchars((string)$_GET['send_error']) ?></div>
             <?php endif; ?>
             <?php if (isset($_GET['mailbox_success']) && (string)$_GET['mailbox_success'] === 'moved_spam'): ?>
-                <div class="alert alert-success">Messaggio spostato in Spam.</div>
+                <div class="alert alert-success">Messaggio spostato in Spam. I prossimi messaggi dello stesso mittente verranno filtrati automaticamente.</div>
             <?php elseif (isset($_GET['mailbox_success']) && (string)$_GET['mailbox_success'] === 'moved_trash'): ?>
                 <div class="alert alert-success">Messaggio spostato nel Cestino.</div>
             <?php elseif (isset($_GET['mailbox_success']) && (string)$_GET['mailbox_success'] === 'folder_cleared'): ?>
@@ -1462,44 +1466,41 @@ try {
                         <button type="button" class="btn btn-danger" id="closeComposeBtn">Chiudi</button>
                     </div>
                     <div class="compose-body">
-                        <?php if (!$hasSmtp): ?>
-                            <div class="alert alert-error">Configura prima un account SMTP in Impostazioni.</div>
-                        <?php else: ?>
-                            <form method="POST" action="send-email.php" id="composeForm">
-                                <input type="hidden" name="redirect" value="index.php?page=mailbox&id=<?= (int)$mailboxId ?>&folder=<?= (int)$folderId ?>&message=<?= (int)$messageId ?>">
-                                <div class="form-group">
-                                    <label>Account SMTP</label>
-                                    <select name="smtp_id" required>
-                                        <?php foreach ($smtpAccounts as $smtp): ?>
-                                            <option value="<?= (int)$smtp['id'] ?>">
-                                                <?= htmlspecialchars($smtp['name']) ?> (<?= htmlspecialchars($smtp['from_email']) ?>)
-                                            </option>
-                                        <?php endforeach; ?>
-                                    </select>
-                                </div>
-                                <div class="form-group">
-                                    <label>A</label>
-                                    <input type="text" name="to" id="composeTo" required>
-                                </div>
-                                <div class="form-group">
-                                    <label>CC</label>
-                                    <input type="text" name="cc" id="composeCc">
-                                </div>
-                                <div class="form-group">
-                                    <label>BCC</label>
-                                    <input type="text" name="bcc" id="composeBcc">
-                                </div>
-                                <div class="form-group">
-                                    <label>Oggetto</label>
-                                    <input type="text" name="subject" id="composeSubject" required>
-                                </div>
-                                <div class="form-group">
-                                    <label>Messaggio</label>
-                                    <textarea name="body" id="composeBody" rows="12" required></textarea>
-                                </div>
-                                <button type="submit" class="btn btn-success">Invia</button>
-                            </form>
-                        <?php endif; ?>
+                        <form method="POST" action="send-email.php" id="composeForm">
+                            <input type="hidden" name="redirect" value="index.php?page=mailbox&id=<?= (int)$mailboxId ?>&folder=<?= (int)$folderId ?>&message=<?= (int)$messageId ?>">
+                            <div class="form-group">
+                                <label>Metodo invio</label>
+                                <select name="smtp_id">
+                                    <option value="0" <?= $hasSmtp ? '' : 'selected' ?>>mail() interna (fallback)</option>
+                                    <?php foreach ($smtpAccounts as $smtp): ?>
+                                        <option value="<?= (int)$smtp['id'] ?>">
+                                            SMTP · <?= htmlspecialchars($smtp['name']) ?> (<?= htmlspecialchars($smtp['from_email']) ?>)
+                                        </option>
+                                    <?php endforeach; ?>
+                                </select>
+                            </div>
+                            <div class="form-group">
+                                <label>A</label>
+                                <input type="text" name="to" id="composeTo" required>
+                            </div>
+                            <div class="form-group">
+                                <label>CC</label>
+                                <input type="text" name="cc" id="composeCc">
+                            </div>
+                            <div class="form-group">
+                                <label>BCC</label>
+                                <input type="text" name="bcc" id="composeBcc">
+                            </div>
+                            <div class="form-group">
+                                <label>Oggetto</label>
+                                <input type="text" name="subject" id="composeSubject" required>
+                            </div>
+                            <div class="form-group">
+                                <label>Messaggio</label>
+                                <textarea name="body" id="composeBody" rows="12" required></textarea>
+                            </div>
+                            <button type="submit" class="btn btn-success">Invia</button>
+                        </form>
                     </div>
                 </div>
             </div>
@@ -1591,43 +1592,42 @@ try {
                 <?php endif; ?>
                 
                 <?php if (empty($smtpAccounts)): ?>
-                    <p>Non hai ancora configurato un account SMTP.</p>
-                    <a href="?page=settings" class="btn">Configura SMTP</a>
-                <?php else: ?>
-                    <form method="POST" action="send-email.php">
-                        <div class="form-group">
-                            <label>Account SMTP</label>
-                            <select name="smtp_id" required>
-                                <?php foreach ($smtpAccounts as $smtp): ?>
-                                    <option value="<?= $smtp['id'] ?>">
-                                        <?= htmlspecialchars($smtp['name']) ?> (<?= htmlspecialchars($smtp['from_email']) ?>)
-                                    </option>
-                                <?php endforeach; ?>
-                            </select>
-                        </div>
-                        <div class="form-group">
-                            <label>A</label>
-                            <input type="text" name="to" required placeholder="destinatario@example.com">
-                        </div>
-                        <div class="form-group">
-                            <label>CC</label>
-                            <input type="text" name="cc" placeholder="cc1@example.com, cc2@example.com">
-                        </div>
-                        <div class="form-group">
-                            <label>BCC</label>
-                            <input type="text" name="bcc" placeholder="bcc1@example.com, bcc2@example.com">
-                        </div>
-                        <div class="form-group">
-                            <label>Oggetto</label>
-                            <input type="text" name="subject" required>
-                        </div>
-                        <div class="form-group">
-                            <label>Messaggio</label>
-                            <textarea name="body" rows="10" required></textarea>
-                        </div>
-                        <button type="submit" class="btn btn-success">Invia</button>
-                    </form>
+                    <div class="alert">Nessun account SMTP configurato: verrà usata la funzione mail() interna di PHP.</div>
                 <?php endif; ?>
+                <form method="POST" action="send-email.php">
+                    <div class="form-group">
+                        <label>Metodo invio</label>
+                        <select name="smtp_id">
+                            <option value="0" <?= empty($smtpAccounts) ? 'selected' : '' ?>>mail() interna (fallback)</option>
+                            <?php foreach ($smtpAccounts as $smtp): ?>
+                                <option value="<?= $smtp['id'] ?>">
+                                    SMTP · <?= htmlspecialchars($smtp['name']) ?> (<?= htmlspecialchars($smtp['from_email']) ?>)
+                                </option>
+                            <?php endforeach; ?>
+                        </select>
+                    </div>
+                    <div class="form-group">
+                        <label>A</label>
+                        <input type="text" name="to" required placeholder="destinatario@example.com">
+                    </div>
+                    <div class="form-group">
+                        <label>CC</label>
+                        <input type="text" name="cc" placeholder="cc1@example.com, cc2@example.com">
+                    </div>
+                    <div class="form-group">
+                        <label>BCC</label>
+                        <input type="text" name="bcc" placeholder="bcc1@example.com, bcc2@example.com">
+                    </div>
+                    <div class="form-group">
+                        <label>Oggetto</label>
+                        <input type="text" name="subject" required>
+                    </div>
+                    <div class="form-group">
+                        <label>Messaggio</label>
+                        <textarea name="body" rows="10" required></textarea>
+                    </div>
+                    <button type="submit" class="btn btn-success">Invia</button>
+                </form>
             </div>
 
         <?php elseif ($page == 'attachments'): ?>
@@ -1840,49 +1840,46 @@ try {
             <?php if ($forwardAttachmentId > 0): ?>
                 <div class="card" id="forward-pane">
                     <h2>Inoltro rapido allegato</h2>
-                    <?php if (!$hasSmtp): ?>
-                        <div class="alert alert-error">Configura prima un account SMTP in Impostazioni.</div>
-                    <?php else: ?>
-                        <form method="POST" action="send-email.php">
-                            <input type="hidden" name="redirect" value="index.php?<?= htmlspecialchars(http_build_query(array_merge($attachmentsBaseParams, ['forward_attachment' => $forwardAttachmentId]))) ?>#forward-pane">
-                            <input type="hidden" name="attachment_ids[]" value="<?= (int)$forwardAttachmentId ?>">
-                            <div class="form-group">
-                                <label>File selezionato</label>
-                                <input type="text" value="<?= htmlspecialchars((string)$forwardAttachment['filename']) ?>" readonly>
-                            </div>
-                            <div class="form-group">
-                                <label>Account SMTP</label>
-                                <select name="smtp_id" required>
-                                    <?php foreach ($smtpAccounts as $smtp): ?>
-                                        <option value="<?= (int)$smtp['id'] ?>">
-                                            <?= htmlspecialchars($smtp['name']) ?> (<?= htmlspecialchars($smtp['from_email']) ?>)
-                                        </option>
-                                    <?php endforeach; ?>
-                                </select>
-                            </div>
-                            <div class="form-group">
-                                <label>A</label>
-                                <input type="text" name="to" required placeholder="destinatario@example.com">
-                            </div>
-                            <div class="form-group">
-                                <label>CC</label>
-                                <input type="text" name="cc" placeholder="cc1@example.com, cc2@example.com">
-                            </div>
-                            <div class="form-group">
-                                <label>BCC</label>
-                                <input type="text" name="bcc" placeholder="bcc1@example.com, bcc2@example.com">
-                            </div>
-                            <div class="form-group">
-                                <label>Oggetto</label>
-                                <input type="text" name="subject" required value="<?= htmlspecialchars('Fwd: ' . (string)$forwardAttachment['filename']) ?>">
-                            </div>
-                            <div class="form-group">
-                                <label>Messaggio</label>
-                                <textarea name="body" rows="8" required><?= htmlspecialchars("Inoltro allegato: " . (string)$forwardAttachment['filename'] . "\nMittente originale: " . (string)$forwardAttachment['sender_email'] . "\nOggetto originale: " . (string)$forwardAttachment['subject']) ?></textarea>
-                            </div>
-                            <button type="submit" class="btn btn-success">Invia inoltro</button>
-                        </form>
-                    <?php endif; ?>
+                    <form method="POST" action="send-email.php">
+                        <input type="hidden" name="redirect" value="index.php?<?= htmlspecialchars(http_build_query(array_merge($attachmentsBaseParams, ['forward_attachment' => $forwardAttachmentId]))) ?>#forward-pane">
+                        <input type="hidden" name="attachment_ids[]" value="<?= (int)$forwardAttachmentId ?>">
+                        <div class="form-group">
+                            <label>File selezionato</label>
+                            <input type="text" value="<?= htmlspecialchars((string)$forwardAttachment['filename']) ?>" readonly>
+                        </div>
+                        <div class="form-group">
+                            <label>Metodo invio</label>
+                            <select name="smtp_id">
+                                <option value="0" <?= $hasSmtp ? '' : 'selected' ?>>mail() interna (fallback)</option>
+                                <?php foreach ($smtpAccounts as $smtp): ?>
+                                    <option value="<?= (int)$smtp['id'] ?>">
+                                        SMTP · <?= htmlspecialchars($smtp['name']) ?> (<?= htmlspecialchars($smtp['from_email']) ?>)
+                                    </option>
+                                <?php endforeach; ?>
+                            </select>
+                        </div>
+                        <div class="form-group">
+                            <label>A</label>
+                            <input type="text" name="to" required placeholder="destinatario@example.com">
+                        </div>
+                        <div class="form-group">
+                            <label>CC</label>
+                            <input type="text" name="cc" placeholder="cc1@example.com, cc2@example.com">
+                        </div>
+                        <div class="form-group">
+                            <label>BCC</label>
+                            <input type="text" name="bcc" placeholder="bcc1@example.com, bcc2@example.com">
+                        </div>
+                        <div class="form-group">
+                            <label>Oggetto</label>
+                            <input type="text" name="subject" required value="<?= htmlspecialchars('Fwd: ' . (string)$forwardAttachment['filename']) ?>">
+                        </div>
+                        <div class="form-group">
+                            <label>Messaggio</label>
+                            <textarea name="body" rows="8" required><?= htmlspecialchars("Inoltro allegato: " . (string)$forwardAttachment['filename'] . "\nMittente originale: " . (string)$forwardAttachment['sender_email'] . "\nOggetto originale: " . (string)$forwardAttachment['subject']) ?></textarea>
+                        </div>
+                        <button type="submit" class="btn btn-success">Invia inoltro</button>
+                    </form>
                 </div>
             <?php endif; ?>
 
@@ -2664,10 +2661,18 @@ try {
                     echo '</div>';
                 }
                 
-                if (isset($_GET['revoke'])) {
-                    $token = $_GET['revoke'];
-                    $db->revokeTelegramToken($userId, $token);
-                    echo '<div class="alert alert-success">Token revocato con successo!</div>';
+                if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['revoke_token'])) {
+                    $token = trim((string)($_POST['revoke_token'] ?? ''));
+                    if ($token !== '') {
+                        $db->revokeTelegramToken($userId, $token);
+                        echo '<div class="alert alert-success">Token revocato con successo!</div>';
+                    }
+                } elseif (isset($_GET['revoke'])) {
+                    $token = trim((string)($_GET['revoke'] ?? ''));
+                    if ($token !== '') {
+                        $db->revokeTelegramToken($userId, $token);
+                        echo '<div class="alert alert-success">Token revocato con successo!</div>';
+                    }
                 }
                 
                 $tokens = $db->listTelegramTokens($userId);
@@ -2712,7 +2717,10 @@ try {
                                     </td>
                                     <td>
                                         <?php if (!$t['is_revoked']): ?>
-                                            <a href="?page=settings&revoke=<?= htmlspecialchars($t['token']) ?>" class="btn btn-danger" onclick="return confirm('Revocare questo token?')">Revoca</a>
+                                            <form method="POST" action="?page=settings" style="display:inline-block; margin:0;">
+                                                <input type="hidden" name="revoke_token" value="<?= htmlspecialchars((string)$t['token']) ?>">
+                                                <button type="submit" class="btn btn-danger" onclick="return confirm('Revocare questo token?')">Revoca</button>
+                                            </form>
                                         <?php endif; ?>
                                     </td>
                                 </tr>

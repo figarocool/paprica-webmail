@@ -1160,6 +1160,31 @@ class Database {
         return $row ?: null;
     }
 
+    public function getMessageSenderEmailForUser(int $messageId, int $userId): string {
+        $stmt = $this->db->prepare('
+            SELECT m.sender_email, m.encrypted
+            FROM messages m
+            JOIN folders f ON f.id = m.folder_id
+            JOIN mailboxes mb ON mb.id = f.mailbox_id
+            WHERE m.id = :message_id AND mb.user_id = :user_id
+            LIMIT 1
+        ');
+        $stmt->execute([
+            ':message_id' => $messageId,
+            ':user_id' => $userId
+        ]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+        if (!$row) {
+            return '';
+        }
+
+        $senderEmail = (string)($row['sender_email'] ?? '');
+        if ($this->crypto && !empty($row['encrypted'])) {
+            $senderEmail = $this->crypto->decrypt($senderEmail);
+        }
+        return $this->normalizeSenderEmail($senderEmail);
+    }
+
     public function getAttachmentPathsByMessageForUser(int $messageId, int $userId): array {
         $stmt = $this->db->prepare('
             SELECT a.file_path
