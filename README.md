@@ -1,6 +1,29 @@
 # Paprica webmail
 
-Paprica webmail è un client web in PHP per archiviare email IMAP/POP3 in modo sicuro, con cifratura dei contenuti e allegati su database SQLite.
+Un archivio di posta che tieni sul tuo server: scarica le email dalle tue caselle IMAP o POP3, le salva **cifrate** in un database SQLite e te le fa leggere dal browser.
+
+*Self-hosted PHP webmail that archives IMAP/POP3 mail, encrypted, in SQLite. The interface is in Italian.*
+
+![Lettura di un messaggio](immagini/messaggio.png)
+
+| Statistiche dei mittenti | Caselle e impostazioni |
+|---|---|
+| ![Statistiche](immagini/stats.png) | ![Impostazioni](immagini/settings.png) |
+
+Le schermate usano solo messaggi e indirizzi inventati.
+
+## Come funziona, in breve
+
+1. Crei l'utente con `setup.php`. Il browser genera una **chiave privata**: salvala, serve per entrare insieme alla password.
+2. Aggiungi una o piu' caselle.
+3. La posta viene scaricata e cifrata; la leggi, cerchi, filtri e pulisci dal browser.
+
+Ci sono due modi di lavorare, scelti con `BLIND_STORAGE_ENABLED` in `config.php`:
+
+| Valore | Chi scarica la posta | Chi puo' decifrarla |
+|---|---|---|
+| `true` (predefinito) | `imap_sync.py`, da un altro computer, che cifra con la tua chiave pubblica e invia a `blind-upload.php` | il tuo browser, con la chiave blind privata |
+| `false` | il server stesso, con `cron-sync.php` o dal sito | anche il server |
 
 ## Panoramica
 
@@ -137,10 +160,24 @@ Verifica script Python:
 python -m py_compile imap_sync.py
 ```
 
-Sincronizzazione pianificata:
+Sincronizzazione dal server (solo con `BLIND_STORAGE_ENABLED = false`; il token si crea in Impostazioni):
 
 ```bash
-php cron-sync.php
+MAILARCHIVE_CRON_TOKEN=IL_TUO_TOKEN php cron-sync.php --json=1
+```
+
+Sincronizzazione da un altro computer (con `BLIND_STORAGE_ENABLED = true`):
+
+```bash
+pip install -r requirements.txt
+export PAPRICA_BLIND_UPLOAD_URL=https://posta.example.com/blind-upload.php
+export PAPRICA_API_TOKEN=IL_TUO_TOKEN
+export PAPRICA_MAILBOX_ID=1
+export PAPRICA_IMAP_HOST=imap.example.com
+export PAPRICA_IMAP_USERNAME=utente@example.com
+export PAPRICA_IMAP_PASSWORD=la-password
+export PAPRICA_RECIPIENT_PUBLIC_KEY_B64=LA_TUA_CHIAVE_PUBBLICA_BLIND
+python imap_sync.py
 ```
 
 ## Troubleshooting rapido
@@ -155,8 +192,24 @@ php cron-sync.php
 - Prestazioni:
   - usa job schedulati per sync pesanti e riduci sync concorrenti
 
+## Prima di metterlo in rete
+
+- `data/` contiene database, allegati e chiave: **non deve essere raggiungibile dal web**. Per Apache ci pensa `.htaccess` (servono `mod_rewrite` e `AllowOverride All`), per IIS `web.config`. Con **Nginx** aggiungi tu:
+
+  ```nginx
+  location ~ ^/(data|logs)(/|$) { deny all; }
+  ```
+
+  Controlla che `https://tuo-sito/data/master_wrapping_key.b64` risponda 403 o 404.
+- Dopo aver creato il tuo utente **togli `setup.php` e `test.php`** dal server: chi apre `setup.php` puo' creare altri utenti.
+- Il codice non ha avuto una verifica di sicurezza indipendente.
+
 ## Note operative
 
 - In produzione usa HTTPS obbligatorio
 - Pianifica backup regolare di `data/`
 - Mantieni PHP e librerie aggiornate per patch di sicurezza
+
+## Licenza
+
+MIT, vedi [LICENSE](LICENSE). `assets/vendor/nacl-fast.min.js` e' TweetNaCl.js.

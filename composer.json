@@ -1,0 +1,21 @@
+{
+    "name": "paprica/mail-archive",
+    "description": "Sistema di archiviazione email sicuro con crittografia end-to-end",
+    "type": "project",
+    "require": {
+        "php": ">=8.0",
+        "ext-pdo": "*",
+        "ext-pdo_sqlite": "*",
+        "ext-imap": "*",
+        "ext-sodium": "*",
+        "ext-mbstring": "*"
+    },
+    "license": "MIT",
+    "authors": [
+        {
+            "name": "Stefano Basile"
+        }
+    ],
+    "minimum-stability": "stable",
+    "prefer-stable": true
+}

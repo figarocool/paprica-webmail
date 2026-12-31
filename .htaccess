@@ -1,0 +1,37 @@
+<IfModule mod_rewrite.c>
+    RewriteEngine On
+
+    # Database, chiavi, allegati e log non si scaricano mai dal browser
+    RewriteRule ^(data|logs)(/|$) - [F,L]
+    
+    RewriteCond %{REQUEST_FILENAME} !-f
+    RewriteCond %{REQUEST_FILENAME} !-d
+    
+    RewriteRule ^(.*)$ index.php [QSA,L]
+</IfModule>
+
+<Files ~ "^\.">
+    Order allow,deny
+    Deny from all
+</Files>
+
+<FilesMatch "^(config\.php|CryptoManager\.php|Database\.php|AuthManager\.php|EmailClient\.php|SyncManager\.php|LayeredCryptoManager\.php|AntiDebug\.php|TelegramBot\.php|SmtpClient\.php)$">
+    Order allow,deny
+    Deny from all
+</FilesMatch>
+
+<FilesMatch "\.(log|md|txt|json|db|sqlite3?|b64|enc|py|ps1)$">
+    Order allow,deny
+    Deny from all
+</FilesMatch>
+
+<IfModule mod_headers.c>
+    Header set X-Content-Type-Options "nosniff"
+    Header set X-Frame-Options "SAMEORIGIN"
+    Header set X-XSS-Protection "1; mode=block"
+</IfModule>
+
+php_flag display_errors Off
+php_value error_reporting E_ALL
+php_value log_errors On
+php_value error_log "logs/php_errors.log"

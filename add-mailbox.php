@@ -72,7 +72,9 @@ try {
             exit;
         }
 
-        $payload = $db->buildMailboxBackupPayloadForUser($mailboxId, $userId);
+        $payload = Config::BLIND_STORAGE_ENABLED
+            ? $db->buildMailboxBackupPayloadCipherForUser($mailboxId, $userId)
+            : $db->buildMailboxBackupPayloadForUser($mailboxId, $userId);
         $zipPath = tempnam(sys_get_temp_dir(), 'mbx_backup_');
         if ($zipPath === false) {
             throw new RuntimeException('Impossibile creare il file temporaneo di backup');
@@ -155,6 +157,12 @@ try {
             header("Location: {$settingsRedirect}&mailbox_error=manifest_non_valido");
             exit;
         }
+        $isCipherManifest = (bool)($payload['meta']['ciphertext'] ?? false);
+        if (Config::BLIND_STORAGE_ENABLED && !$isCipherManifest) {
+            $zip->close();
+            header("Location: {$settingsRedirect}&mailbox_error=backup_non_cifrato_in_blind");
+            exit;
+        }
 
         $oldPaths = $db->clearMailboxArchiveForUser($mailboxId, $userId);
         foreach ($oldPaths as $oldPath) {
@@ -192,7 +200,7 @@ try {
                     $uid = uniqid('rest_', true);
                 }
 
-                $messageId = $db->addMessage([
+                $messageBaseData = [
                     'folder_id' => $newFolderId,
                     'uid' => $uid,
                     'subject' => (string)($messagePayload['subject'] ?? ''),
@@ -207,7 +215,10 @@ try {
                     'received_date' => (string)($messagePayload['received_date'] ?? date('Y-m-d H:i:s')),
                     'size' => (int)($messagePayload['size'] ?? 0),
                     'has_attachments' => (int)($messagePayload['has_attachments'] ?? 0)
-                ]);
+                ];
+                $messageId = $isCipherManifest
+                    ? $db->addMessageCipher($messageBaseData)
+                    : $db->addMessage($messageBaseData);
 
                 $attachments = $messagePayload['attachments'] ?? [];
                 if (!is_array($attachments)) {
@@ -228,18 +239,26 @@ try {
                         continue;
                     }
 
-                    $safeStorageName = uniqid('att_', true) . '_' . preg_replace('/[^a-zA-Z0-9._-]/', '_', basename($sourcePath));
+                    $safeStorageName = bin2hex(random_bytes(16)) . '.enc';
                     $targetPath = Config::ATTACHMENTS_DIR . '/' . $safeStorageName;
-                    file_put_contents($targetPath, $attachmentBinary);
+                    $bytesWritten = file_put_contents($targetPath, $attachmentBinary);
+                    if (!is_int($bytesWritten) || $bytesWritten <= 0) {
+                        continue;
+                    }
 
-                    $db->addAttachment($messageId, [
+                    $attachmentBaseData = [
                         'filename' => (string)($attachmentPayload['filename'] ?? 'allegato'),
                         'mime_type' => (string)($attachmentPayload['mime_type'] ?? 'application/octet-stream'),
                         'content_id' => (string)($attachmentPayload['content_id'] ?? ''),
                         'content_disposition' => (string)($attachmentPayload['content_disposition'] ?? ''),
                         'size' => (int)($attachmentPayload['size'] ?? strlen($attachmentBinary)),
                         'file_path' => $safeStorageName
-                    ]);
+                    ];
+                    if ($isCipherManifest) {
+                        $db->addAttachmentCipher($messageId, $attachmentBaseData);
+                    } else {
+                        $db->addAttachment($messageId, $attachmentBaseData);
+                    }
                 }
             }
             $db->updateFolderSyncData($newFolderId);

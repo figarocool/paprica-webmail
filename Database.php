@@ -20,19 +20,21 @@ class Database {
         $this->crypto = $crypto;
     }
     
-    public function createUser(string $username, string $password): int {
+    public function createUser(string $username, string $password, string $signingPublicKey): int {
         $encryptionKey = CryptoManager::generateKey();
         $passwordHash = CryptoManager::hashPassword($password);
+        $storedEncryptionKey = CryptoManager::wrapUserKey($encryptionKey);
         
         $stmt = $this->db->prepare('
-            INSERT INTO users (username, password_hash, encryption_key) 
-            VALUES (:username, :password_hash, :encryption_key)
+            INSERT INTO users (username, password_hash, encryption_key, signing_public_key) 
+            VALUES (:username, :password_hash, :encryption_key, :signing_public_key)
         ');
         
         $stmt->execute([
             ':username' => $username,
             ':password_hash' => $passwordHash,
-            ':encryption_key' => base64_encode($encryptionKey)
+            ':encryption_key' => $storedEncryptionKey,
+            ':signing_public_key' => $signingPublicKey
         ]);
         
         return (int)$this->db->lastInsertId();
@@ -40,7 +42,7 @@ class Database {
     
     public function verifyUser(string $username, string $password): ?array {
         $stmt = $this->db->prepare('
-            SELECT id, username, password_hash, encryption_key 
+            SELECT id, username, password_hash, encryption_key, signing_public_key
             FROM users WHERE username = :username
         ');
         
@@ -48,14 +50,37 @@ class Database {
         $user = $stmt->fetch(PDO::FETCH_ASSOC);
         
         if ($user && CryptoManager::verifyPassword($password, $user['password_hash'])) {
+            $encryptionKey = CryptoManager::unwrapUserKey((string)$user['encryption_key']);
+            if (!str_starts_with((string)$user['encryption_key'], 'v2:')) {
+                $this->upgradeLegacyUserEncryptionKey((int)$user['id'], $encryptionKey);
+            }
+
             return [
                 'id' => $user['id'],
                 'username' => $user['username'],
-                'encryption_key' => base64_decode($user['encryption_key'])
+                'encryption_key' => $encryptionKey,
+                'signing_public_key' => (string)($user['signing_public_key'] ?? '')
             ];
         }
         
         return null;
+    }
+
+    public function getUserLoginChallengeData(string $username): ?array {
+        $stmt = $this->db->prepare('
+            SELECT id, username, signing_public_key
+            FROM users WHERE username = :username
+        ');
+        $stmt->execute([':username' => $username]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+        if (!$row) {
+            return null;
+        }
+        return [
+            'id' => (int)$row['id'],
+            'username' => (string)$row['username'],
+            'signing_public_key' => (string)($row['signing_public_key'] ?? '')
+        ];
     }
     
     public function createSession(int $userId, string $sessionId, string $ip, string $ua): void {
@@ -480,6 +505,39 @@ class Database {
         
         return (int)$this->db->lastInsertId();
     }
+
+    public function addMessageCipher(array $messageData): int {
+        $stmt = $this->db->prepare('
+            INSERT INTO messages (
+                folder_id, uid, subject, sender, sender_email, recipient,
+                cc, bcc, body_plain, body_html, sent_date, received_date,
+                size, has_attachments, encrypted
+            ) VALUES (
+                :folder_id, :uid, :subject, :sender, :sender_email, :recipient,
+                :cc, :bcc, :body_plain, :body_html, :sent_date, :received_date,
+                :size, :has_attachments, 1
+            )
+        ');
+
+        $stmt->execute([
+            ':folder_id' => $messageData['folder_id'],
+            ':uid' => $messageData['uid'],
+            ':subject' => $messageData['subject'] ?? '',
+            ':sender' => $messageData['sender'] ?? '',
+            ':sender_email' => $messageData['sender_email'] ?? '',
+            ':recipient' => $messageData['recipient'] ?? '',
+            ':cc' => $messageData['cc'] ?? '',
+            ':bcc' => $messageData['bcc'] ?? '',
+            ':body_plain' => $messageData['body_plain'] ?? '',
+            ':body_html' => $messageData['body_html'] ?? '',
+            ':sent_date' => $messageData['sent_date'],
+            ':received_date' => $messageData['received_date'] ?? date('Y-m-d H:i:s'),
+            ':size' => $messageData['size'] ?? 0,
+            ':has_attachments' => $messageData['has_attachments'] ?? 0
+        ]);
+
+        return (int)$this->db->lastInsertId();
+    }
     
     public function getMessage(int $messageId): ?array {
         $stmt = $this->db->prepare('SELECT * FROM messages WHERE id = :id');
@@ -530,6 +588,24 @@ class Database {
         return array_map([$this, 'decryptMessagePreview'], $messages);
     }
 
+    public function getMessagesForListCipher(int $folderId, int $limit = 50, int $offset = 0): array {
+        $stmt = $this->db->prepare('
+            SELECT id, folder_id, uid, subject, sender, sender_email, sent_date, received_date, size, has_attachments, encrypted
+            FROM messages
+            WHERE folder_id = :folder_id
+            ORDER BY received_date DESC
+            LIMIT :limit OFFSET :offset
+        ');
+
+        $stmt->execute([
+            ':folder_id' => $folderId,
+            ':limit' => $limit,
+            ':offset' => $offset
+        ]);
+
+        return $stmt->fetchAll(PDO::FETCH_ASSOC);
+    }
+
     public function countMessagesInFolder(int $folderId): int {
         $stmt = $this->db->prepare('
             SELECT COUNT(*) AS count
@@ -538,6 +614,51 @@ class Database {
         ');
         $stmt->execute([':folder_id' => $folderId]);
         return (int)$stmt->fetch(PDO::FETCH_ASSOC)['count'];
+    }
+
+    public function markMessageReadForUser(int $messageId, int $userId): bool {
+        if ($messageId <= 0 || $userId <= 0) {
+            return false;
+        }
+
+        $stmt = $this->db->prepare('
+            INSERT INTO message_read_state (user_id, message_id, read_at)
+            VALUES (:user_id, :message_id, :read_at)
+            ON CONFLICT(user_id, message_id) DO UPDATE SET read_at = excluded.read_at
+        ');
+        return $stmt->execute([
+            ':user_id' => $userId,
+            ':message_id' => $messageId,
+            ':read_at' => date('Y-m-d H:i:s')
+        ]);
+    }
+
+    public function getMessageReadLookupForUser(int $userId, array $messageIds): array {
+        if ($userId <= 0 || empty($messageIds)) {
+            return [];
+        }
+
+        $normalizedIds = array_values(array_unique(array_filter(array_map('intval', $messageIds), static fn(int $id): bool => $id > 0)));
+        if (empty($normalizedIds)) {
+            return [];
+        }
+
+        $placeholders = implode(',', array_fill(0, count($normalizedIds), '?'));
+        $stmt = $this->db->prepare("
+            SELECT message_id
+            FROM message_read_state
+            WHERE user_id = ?
+            AND message_id IN ($placeholders)
+        ");
+        $params = array_merge([$userId], $normalizedIds);
+        $stmt->execute($params);
+        $rows = $stmt->fetchAll(PDO::FETCH_COLUMN);
+
+        $lookup = [];
+        foreach ($rows as $messageId) {
+            $lookup[(int)$messageId] = true;
+        }
+        return $lookup;
     }
 
     public function searchMessagesInFolder(int $folderId, string $query, int $limit = 50, int $offset = 0): array {
@@ -643,6 +764,25 @@ class Database {
         return array_map([$this, 'decryptSenderPreview'], $rows);
     }
 
+    public function getStatsMessagesBatchCipherForUser(int $userId, int $limit = 1500, int $offset = 0): array {
+        $limit = max(1, $limit);
+        $offset = max(0, $offset);
+        $stmt = $this->db->prepare('
+            SELECT m.sender, m.sender_email, m.sent_date, m.received_date
+            FROM messages m
+            JOIN folders f ON f.id = m.folder_id
+            JOIN mailboxes mb ON mb.id = f.mailbox_id
+            WHERE mb.user_id = :user_id
+            ORDER BY m.id ASC
+            LIMIT :limit OFFSET :offset
+        ');
+        $stmt->bindValue(':user_id', $userId, PDO::PARAM_INT);
+        $stmt->bindValue(':limit', $limit, PDO::PARAM_INT);
+        $stmt->bindValue(':offset', $offset, PDO::PARAM_INT);
+        $stmt->execute();
+        return $stmt->fetchAll(PDO::FETCH_ASSOC);
+    }
+
     public function getStatsAttachmentsBatchForUser(int $userId, int $limit = 1500, int $offset = 0): array {
         $limit = max(1, $limit);
         $offset = max(0, $offset);
@@ -662,6 +802,26 @@ class Database {
         $stmt->execute();
         $rows = $stmt->fetchAll(PDO::FETCH_ASSOC);
         return array_map([$this, 'decryptSenderPreview'], $rows);
+    }
+
+    public function getStatsAttachmentsBatchCipherForUser(int $userId, int $limit = 1500, int $offset = 0): array {
+        $limit = max(1, $limit);
+        $offset = max(0, $offset);
+        $stmt = $this->db->prepare('
+            SELECT m.sender, m.sender_email, a.size
+            FROM attachments a
+            JOIN messages m ON m.id = a.message_id
+            JOIN folders f ON f.id = m.folder_id
+            JOIN mailboxes mb ON mb.id = f.mailbox_id
+            WHERE mb.user_id = :user_id
+            ORDER BY a.id ASC
+            LIMIT :limit OFFSET :offset
+        ');
+        $stmt->bindValue(':user_id', $userId, PDO::PARAM_INT);
+        $stmt->bindValue(':limit', $limit, PDO::PARAM_INT);
+        $stmt->bindValue(':offset', $offset, PDO::PARAM_INT);
+        $stmt->execute();
+        return $stmt->fetchAll(PDO::FETCH_ASSOC);
     }
 
     public function getMailboxMessagesBatchForUser(int $mailboxId, int $userId, int $limit = 20, int $offset = 0): array {
@@ -1396,6 +1556,80 @@ class Database {
         return $payload;
     }
 
+    public function buildMailboxBackupPayloadCipherForUser(int $mailboxId, int $userId): array {
+        $mailbox = $this->getMailboxForUser($mailboxId, $userId);
+        if (!$mailbox) {
+            throw new RuntimeException('Casella non trovata');
+        }
+
+        $payload = [
+            'meta' => [
+                'version' => 2,
+                'ciphertext' => true,
+                'exported_at' => date('c'),
+                'mailbox' => [
+                    'id' => (int)$mailbox['id'],
+                    'name' => (string)$mailbox['name'],
+                    'username' => (string)$mailbox['username'],
+                    'type' => (string)$mailbox['type']
+                ]
+            ],
+            'folders' => []
+        ];
+
+        $folders = $this->getFolders($mailboxId);
+        foreach ($folders as $folder) {
+            $folderId = (int)$folder['id'];
+            $messagesPreview = $this->getMessagesForListCipher($folderId, 100000, 0);
+            $messagePayload = [];
+
+            foreach ($messagesPreview as $messagePreview) {
+                $messageId = (int)($messagePreview['id'] ?? 0);
+                if ($messageId <= 0) {
+                    continue;
+                }
+                $message = $this->getMessageCipherForUser($messageId, $userId);
+                if (!$message) {
+                    continue;
+                }
+                $attachments = $this->getAttachmentsForMessageCipherForUser($messageId, $userId);
+                $messagePayload[] = [
+                    'uid' => (string)($message['uid'] ?? ''),
+                    'subject' => (string)($message['subject'] ?? ''),
+                    'sender' => (string)($message['sender'] ?? ''),
+                    'sender_email' => (string)($message['sender_email'] ?? ''),
+                    'recipient' => (string)($message['recipient'] ?? ''),
+                    'cc' => (string)($message['cc'] ?? ''),
+                    'bcc' => (string)($message['bcc'] ?? ''),
+                    'body_plain' => (string)($message['body_plain'] ?? ''),
+                    'body_html' => (string)($message['body_html'] ?? ''),
+                    'sent_date' => (string)($message['sent_date'] ?? ''),
+                    'received_date' => (string)($message['received_date'] ?? ''),
+                    'size' => (int)($message['size'] ?? 0),
+                    'has_attachments' => (int)($message['has_attachments'] ?? 0),
+                    'attachments' => array_map(static function(array $att): array {
+                        return [
+                            'filename' => (string)($att['filename'] ?? ''),
+                            'mime_type' => (string)($att['mime_type'] ?? ''),
+                            'content_id' => (string)($att['content_id'] ?? ''),
+                            'content_disposition' => (string)($att['content_disposition'] ?? ''),
+                            'size' => (int)($att['size'] ?? 0),
+                            'file_path' => (string)($att['file_path'] ?? '')
+                        ];
+                    }, $attachments)
+                ];
+            }
+
+            $payload['folders'][] = [
+                'name' => (string)$folder['name'],
+                'path' => (string)$folder['path'],
+                'messages' => $messagePayload
+            ];
+        }
+
+        return $payload;
+    }
+
     private function getOrCreateSpamFolderForMailbox(int $mailboxId): int {
         $folders = $this->getFolders($mailboxId);
         foreach ($folders as $folder) {
@@ -1549,6 +1783,28 @@ class Database {
         
         return (int)$this->db->lastInsertId();
     }
+
+    public function addAttachmentCipher(int $messageId, array $attachmentData): int {
+        $stmt = $this->db->prepare('
+            INSERT INTO attachments (message_id, filename, mime_type, content_id, content_disposition, size, file_path)
+            VALUES (:message_id, :filename, :mime_type, :content_id, :content_disposition, :size, :file_path)
+        ');
+
+        $stmt->execute([
+            ':message_id' => $messageId,
+            ':filename' => $attachmentData['filename'],
+            ':mime_type' => $attachmentData['mime_type'],
+            ':content_id' => $attachmentData['content_id'] ?? null,
+            ':content_disposition' => $attachmentData['content_disposition'] ?? null,
+            ':size' => $attachmentData['size'],
+            ':file_path' => $attachmentData['file_path']
+        ]);
+
+        $flagStmt = $this->db->prepare('UPDATE messages SET has_attachments = 1 WHERE id = :message_id');
+        $flagStmt->execute([':message_id' => $messageId]);
+
+        return (int)$this->db->lastInsertId();
+    }
     
     public function getAttachments(int $messageId): array {
         $stmt = $this->db->prepare('SELECT * FROM attachments WHERE message_id = :message_id');
@@ -1593,6 +1849,23 @@ class Database {
             $att['filename'] = $this->crypto->decrypt((string)$att['filename']);
             return $att;
         }, $attachments);
+    }
+
+    public function getAttachmentsForMessageCipherForUser(int $messageId, int $userId): array {
+        $stmt = $this->db->prepare('
+            SELECT a.*
+            FROM attachments a
+            JOIN messages m ON m.id = a.message_id
+            JOIN folders f ON f.id = m.folder_id
+            JOIN mailboxes mb ON mb.id = f.mailbox_id
+            WHERE m.id = :message_id AND mb.user_id = :user_id
+            ORDER BY a.id ASC
+        ');
+        $stmt->execute([
+            ':message_id' => $messageId,
+            ':user_id' => $userId
+        ]);
+        return $stmt->fetchAll(PDO::FETCH_ASSOC);
     }
 
     public function getAttachmentPresenceForMessages(int $userId, array $messageIds): array {
@@ -1648,6 +1921,41 @@ class Database {
         $attachment['sender'] = $this->crypto->decrypt((string)$attachment['sender']);
         $attachment['sender_email'] = $this->crypto->decrypt((string)$attachment['sender_email']);
         return $attachment;
+    }
+
+    public function getAttachmentCipherForUser(int $attachmentId, int $userId): ?array {
+        $stmt = $this->db->prepare('
+            SELECT a.*, m.subject, m.sender, m.sender_email, m.sent_date, mb.name AS mailbox_name
+            FROM attachments a
+            JOIN messages m ON m.id = a.message_id
+            JOIN folders f ON f.id = m.folder_id
+            JOIN mailboxes mb ON mb.id = f.mailbox_id
+            WHERE a.id = :attachment_id AND mb.user_id = :user_id
+            LIMIT 1
+        ');
+        $stmt->execute([
+            ':attachment_id' => $attachmentId,
+            ':user_id' => $userId
+        ]);
+        $attachment = $stmt->fetch(PDO::FETCH_ASSOC);
+        return $attachment ?: null;
+    }
+
+    public function getMessageCipherForUser(int $messageId, int $userId): ?array {
+        $stmt = $this->db->prepare('
+            SELECT m.*
+            FROM messages m
+            JOIN folders f ON f.id = m.folder_id
+            JOIN mailboxes mb ON mb.id = f.mailbox_id
+            WHERE m.id = :message_id AND mb.user_id = :user_id
+            LIMIT 1
+        ');
+        $stmt->execute([
+            ':message_id' => $messageId,
+            ':user_id' => $userId
+        ]);
+        $message = $stmt->fetch(PDO::FETCH_ASSOC);
+        return $message ?: null;
     }
 
     public function listAttachmentsForUser(int $userId, string $query = '', string $sort = 'date', string $order = 'desc'): array {
@@ -1715,6 +2023,50 @@ class Database {
         }
 
         return $result;
+    }
+
+    public function listAttachmentsCipherForUser(int $userId, string $sort = 'date', string $order = 'desc'): array {
+        $allowedSort = ['date', 'size', 'filename', 'sender'];
+        $sort = in_array($sort, $allowedSort, true) ? $sort : 'date';
+        $order = strtolower($order) === 'asc' ? 'asc' : 'desc';
+
+        $orderBySql = match ($sort) {
+            'size' => 'a.size',
+            'filename' => 'a.filename',
+            'sender' => 'm.sender_email',
+            default => 'm.sent_date'
+        };
+
+        $stmt = $this->db->prepare("
+            SELECT a.id, a.message_id, a.filename, a.mime_type, a.size, a.file_path,
+                   m.subject, m.sender, m.sender_email, m.sent_date,
+                   mb.name AS mailbox_name, f.name AS folder_name
+            FROM attachments a
+            JOIN messages m ON m.id = a.message_id
+            JOIN folders f ON f.id = m.folder_id
+            JOIN mailboxes mb ON mb.id = f.mailbox_id
+            WHERE mb.user_id = :user_id
+            ORDER BY {$orderBySql} " . strtoupper($order) . ", a.id DESC
+        ");
+        $stmt->execute([':user_id' => $userId]);
+        return $stmt->fetchAll(PDO::FETCH_ASSOC);
+    }
+
+    public function getSearchMessagesCipherForUser(int $userId, int $limit = 100000): array {
+        $limit = max(1, $limit);
+        $stmt = $this->db->prepare('
+            SELECT m.id, m.subject, m.sender_email, m.sent_date
+            FROM messages m
+            JOIN folders f ON f.id = m.folder_id
+            JOIN mailboxes mb ON mb.id = f.mailbox_id
+            WHERE mb.user_id = :user_id
+            ORDER BY COALESCE(m.received_date, m.sent_date) DESC, m.id DESC
+            LIMIT :limit
+        ');
+        $stmt->bindValue(':user_id', $userId, PDO::PARAM_INT);
+        $stmt->bindValue(':limit', $limit, PDO::PARAM_INT);
+        $stmt->execute();
+        return $stmt->fetchAll(PDO::FETCH_ASSOC);
     }
 
     public function deleteAttachmentForUser(int $attachmentId, int $userId): ?array {
@@ -1948,8 +2300,21 @@ class Database {
         return [
             'id' => $result['user_id'],
             'username' => $result['username'],
-            'encryption_key' => base64_decode($result['encryption_key'])
+            'encryption_key' => CryptoManager::unwrapUserKey((string)$result['encryption_key'])
         ];
+    }
+
+    private function upgradeLegacyUserEncryptionKey(int $userId, string $encryptionKey): void {
+        $stmt = $this->db->prepare('
+            UPDATE users
+            SET encryption_key = :encryption_key
+            WHERE id = :user_id
+        ');
+
+        $stmt->execute([
+            ':encryption_key' => CryptoManager::wrapUserKey($encryptionKey),
+            ':user_id' => $userId
+        ]);
     }
     
     public function revokeTelegramToken(int $userId, string $token): bool {
@@ -1974,6 +2339,80 @@ class Database {
             ORDER BY created_at DESC
         ');
         
+        $stmt->execute([':user_id' => $userId]);
+        return $stmt->fetchAll(PDO::FETCH_ASSOC);
+    }
+
+    public function createCronSyncToken(int $userId, string $description = '', int $expiresInHours = 24): string {
+        $token = bin2hex(random_bytes(32));
+        $tokenHash = hash('sha256', $token);
+        $expiresAt = date('Y-m-d H:i:s', time() + ($expiresInHours * 3600));
+
+        $stmt = $this->db->prepare('
+            INSERT INTO cron_sync_tokens (user_id, token_hash, description, expires_at)
+            VALUES (:user_id, :token_hash, :description, :expires_at)
+        ');
+
+        $stmt->execute([
+            ':user_id' => $userId,
+            ':token_hash' => $tokenHash,
+            ':description' => $description,
+            ':expires_at' => $expiresAt
+        ]);
+
+        return $token;
+    }
+
+    public function verifyCronSyncToken(string $token): ?array {
+        $tokenHash = hash('sha256', $token);
+        $stmt = $this->db->prepare('
+            SELECT t.user_id, u.username, u.encryption_key
+            FROM cron_sync_tokens t
+            JOIN users u ON t.user_id = u.id
+            WHERE t.token_hash = :token_hash
+            AND t.expires_at > :now
+            AND t.is_revoked = 0
+        ');
+
+        $stmt->execute([
+            ':token_hash' => $tokenHash,
+            ':now' => date('Y-m-d H:i:s')
+        ]);
+
+        $result = $stmt->fetch(PDO::FETCH_ASSOC);
+        if (!$result) {
+            return null;
+        }
+
+        return [
+            'id' => $result['user_id'],
+            'username' => $result['username'],
+            'encryption_key' => CryptoManager::unwrapUserKey((string)$result['encryption_key'])
+        ];
+    }
+
+    public function revokeCronSyncToken(int $userId, int $tokenId): bool {
+        $stmt = $this->db->prepare('
+            UPDATE cron_sync_tokens
+            SET is_revoked = 1
+            WHERE user_id = :user_id
+            AND id = :token_id
+        ');
+
+        return $stmt->execute([
+            ':user_id' => $userId,
+            ':token_id' => $tokenId
+        ]);
+    }
+
+    public function listCronSyncTokens(int $userId): array {
+        $stmt = $this->db->prepare('
+            SELECT id, description, created_at, expires_at, is_revoked
+            FROM cron_sync_tokens
+            WHERE user_id = :user_id
+            ORDER BY created_at DESC
+        ');
+
         $stmt->execute([':user_id' => $userId]);
         return $stmt->fetchAll(PDO::FETCH_ASSOC);
     }

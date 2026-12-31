@@ -10,6 +10,7 @@ import imaplib
 import ssl
 import email
 import email.policy
+import argparse
 import base64
 import os
 import sys
@@ -17,14 +18,27 @@ import json
 import hashlib
 import secrets
 import threading
+import urllib.request
+import urllib.error
 from pathlib import Path
 from datetime import datetime
 from typing import Optional, Dict, List, Tuple
+
+
+def read_bool_env(name: str, default: bool = False) -> bool:
+    raw = (os.getenv(name, '') or '').strip().lower()
+    if raw in ('1', 'true', 'yes', 'y', 'on'):
+        return True
+    if raw in ('0', 'false', 'no', 'n', 'off'):
+        return False
+    return default
+
 
 # Try to import nacl for encryption (compatible with PHP sodium)
 try:
     import nacl.secret
     import nacl.utils
+    import nacl.public
     NACL_AVAILABLE = True
 except ImportError:
     print("Error: PyNaCl library required. Install with: pip install pynacl")
@@ -63,6 +77,201 @@ class CryptoManager:
             f.write(base64.b64encode(encrypted))
 
 
+class PublicKeyBoxCrypto:
+    def __init__(self, recipient_public_key_b64: str):
+        raw_public = base64.b64decode(recipient_public_key_b64, validate=True)
+        if len(raw_public) != nacl.public.PublicKey.SIZE:
+            raise ValueError("Recipient public key must be 32 bytes")
+        self.recipient_public = nacl.public.PublicKey(raw_public)
+
+    def _encrypt_bytes(self, plain: bytes) -> str:
+        ephemeral_private = nacl.public.PrivateKey.generate()
+        nonce = nacl.utils.random(nacl.public.Box.NONCE_SIZE)
+        box = nacl.public.Box(ephemeral_private, self.recipient_public)
+        encrypted = box.encrypt(plain, nonce)
+        payload = bytes(ephemeral_private.public_key) + nonce + bytes(encrypted.ciphertext)
+        return 'box1:' + base64.b64encode(payload).decode('ascii')
+
+    def encrypt_text(self, value: str) -> str:
+        return self._encrypt_bytes((value or '').encode('utf-8'))
+
+    def encrypt_attachment_bytes_for_upload(self, payload: bytes) -> str:
+        encrypted_text = self._encrypt_bytes(payload or b'')
+        return base64.b64encode(encrypted_text.encode('utf-8')).decode('ascii')
+
+
+class BlindUploadClient:
+    def __init__(self, endpoint_url: str, token: str):
+        self.endpoint_url = endpoint_url
+        self.token = token
+
+    def upload_message(self, payload: Dict) -> Dict:
+        body = json.dumps(payload, ensure_ascii=False).encode('utf-8')
+        request = urllib.request.Request(
+            self.endpoint_url,
+            data=body,
+            method='POST',
+            headers={
+                'Content-Type': 'application/json; charset=utf-8',
+                'Accept': 'application/json',
+                'Authorization': f'Bearer {self.token}'
+            }
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=45) as response:
+                data = response.read().decode('utf-8', errors='replace')
+                parsed = json.loads(data) if data else {}
+                return parsed if isinstance(parsed, dict) else {}
+        except urllib.error.HTTPError as exc:
+            error_body = exc.read().decode('utf-8', errors='replace')
+            parsed = {}
+            try:
+                parsed = json.loads(error_body) if error_body else {}
+            except Exception:
+                parsed = {}
+            message = str(parsed.get('error') or f'HTTP {exc.code}')
+            raise RuntimeError(message) from exc
+        except urllib.error.URLError as exc:
+            raise RuntimeError(f'Errore rete: {exc.reason}') from exc
+
+
+def extract_email(address: str) -> str:
+    import re
+    match = re.search(r'<([^>]+)>', address or '')
+    if match:
+        return match.group(1)
+    match = re.search(r'([\w.-]+@[\w.-]+\.\w+)', address or '')
+    if match:
+        return match.group(1)
+    return address or ''
+
+
+def extract_name(address: str) -> str:
+    import re
+    match = re.search(r'^"?([^"<]+)"?\s*<', address or '')
+    if match:
+        return match.group(1).strip()
+    return address or ''
+
+
+def normalize_content_id(content_id: str) -> Optional[str]:
+    value = (content_id or '').strip()
+    if not value:
+        return None
+    value = value.strip('<>"\' \t\r\n')
+    return value if value else None
+
+
+def is_attachment_part(part) -> bool:
+    if part.is_multipart():
+        return False
+    disposition = (part.get_content_disposition() or '').strip().lower()
+    filename = (part.get_filename() or '').strip()
+    content_id = normalize_content_id(part.get('Content-ID', ''))
+    mime_type = (part.get_content_type() or '').strip().lower()
+    if disposition == 'attachment':
+        return True
+    if disposition == 'inline' and (filename != '' or content_id is not None):
+        return True
+    if filename != '':
+        return True
+    if content_id is not None:
+        return True
+    if disposition == 'inline' and mime_type.startswith('image/'):
+        return True
+    return False
+
+
+def extract_body(msg) -> Tuple[str, str]:
+    body_plain = ''
+    body_html = ''
+    if msg.is_multipart():
+        for part in msg.walk():
+            content_type = part.get_content_type()
+            content_disposition = part.get_content_disposition()
+            if content_disposition == 'attachment':
+                continue
+            if content_type == 'text/plain' and not body_plain:
+                try:
+                    body_plain = part.get_content()
+                except Exception:
+                    pass
+            elif content_type == 'text/html' and not body_html:
+                try:
+                    body_html = part.get_content()
+                except Exception:
+                    pass
+    else:
+        content_type = msg.get_content_type()
+        try:
+            content = msg.get_content()
+            if content_type == 'text/html':
+                body_html = content
+            else:
+                body_plain = content
+        except Exception:
+            pass
+    return body_plain, body_html
+
+
+def parse_folders(folders_data: List) -> List[Dict]:
+    folders = []
+    for folder_line in folders_data:
+        if not folder_line:
+            continue
+        parts = folder_line.decode('utf-8', errors='replace').split(' "/" ')
+        if len(parts) == 2:
+            path = parts[1].strip('"')
+            name = path.split('/')[-1] if '/' in path else path
+            folders.append({'name': name, 'path': path})
+    return folders
+
+
+def load_master_wrapping_key_b64() -> str:
+    encoded_master = (os.getenv('PAPRICA_MASTER_KEY_B64', '') or '').strip()
+    if encoded_master:
+        return encoded_master
+
+    candidates = [
+        Path('data/master_wrapping_key.b64'),
+        Path(__file__).resolve().parent / 'data' / 'master_wrapping_key.b64'
+    ]
+    for key_path in candidates:
+        if key_path.is_file():
+            value = key_path.read_text(encoding='utf-8').strip()
+            if value:
+                os.environ['PAPRICA_MASTER_KEY_B64'] = value
+                return value
+    raise RuntimeError('Missing PAPRICA_MASTER_KEY_B64 and data/master_wrapping_key.b64')
+
+
+def unwrap_user_key(stored_value: str) -> bytes:
+    if isinstance(stored_value, bytes):
+        stored_value = stored_value.decode('utf-8')
+
+    if stored_value.startswith('v2:'):
+        encoded_master = load_master_wrapping_key_b64()
+
+        master_key = base64.b64decode(encoded_master, validate=True)
+        if len(master_key) != nacl.secret.SecretBox.KEY_SIZE:
+            raise RuntimeError('Invalid PAPRICA_MASTER_KEY_B64 length')
+
+        payload = base64.b64decode(stored_value[3:], validate=True)
+        if len(payload) <= nacl.secret.SecretBox.NONCE_SIZE:
+            raise RuntimeError('Invalid wrapped key payload')
+
+        box = nacl.secret.SecretBox(master_key)
+        user_key = box.decrypt(payload)
+        if len(user_key) != nacl.secret.SecretBox.KEY_SIZE:
+            raise RuntimeError('Invalid unwrapped user key length')
+        return user_key
+
+    legacy = base64.b64decode(stored_value, validate=True)
+    if len(legacy) != nacl.secret.SecretBox.KEY_SIZE:
+        raise RuntimeError('Invalid legacy user key length')
+    return legacy
+
+
 class Database:
     """SQLite database access compatible with PHP Database class"""
     
@@ -83,9 +292,29 @@ class Database:
             return {
                 'id': row['id'],
                 'username': row['username'],
-                'encryption_key': base64.b64decode(row['encryption_key'])
+                'encryption_key': unwrap_user_key(row['encryption_key'])
             }
         return None
+
+    def verify_cron_sync_token(self, token: str) -> Optional[Dict]:
+        token_hash = hashlib.sha256(token.encode('utf-8')).hexdigest()
+        cursor = self.conn.execute(
+            '''SELECT t.user_id, u.username, u.encryption_key
+               FROM cron_sync_tokens t
+               JOIN users u ON t.user_id = u.id
+               WHERE t.token_hash = ?
+                 AND t.expires_at > datetime('now')
+                 AND t.is_revoked = 0''',
+            (token_hash,)
+        )
+        row = cursor.fetchone()
+        if not row:
+            return None
+        return {
+            'id': row['user_id'],
+            'username': row['username'],
+            'encryption_key': unwrap_user_key(row['encryption_key'])
+        }
     
     def get_mailboxes(self, user_id: int) -> List[Dict]:
         """Get all mailboxes for user"""
@@ -553,12 +782,159 @@ def get_encryption_key_from_session(db_path: str) -> Optional[bytes]:
     return None
 
 
+def run_external_blind_sync(args):
+    if not args.blind_upload_url:
+        raise RuntimeError('Manca --blind-upload-url')
+    if not args.api_token:
+        raise RuntimeError('Manca --api-token')
+    if not args.mailbox_id or args.mailbox_id <= 0:
+        raise RuntimeError('Manca --mailbox-id valido')
+    if not args.imap_host or not args.imap_username or not args.imap_password:
+        raise RuntimeError('Mancano credenziali IMAP (--imap-host, --imap-username, --imap-password)')
+    if not args.recipient_public_key_b64:
+        raise RuntimeError('Manca --recipient-public-key-b64')
+
+    print("🔒 Modalità blind upload esterna (cifratura con chiave pubblica)")
+    crypto = PublicKeyBoxCrypto(args.recipient_public_key_b64.strip())
+    uploader = BlindUploadClient(args.blind_upload_url.strip(), args.api_token.strip())
+    mailbox_id = int(args.mailbox_id)
+
+    if args.imap_ssl:
+        server = imaplib.IMAP4_SSL(args.imap_host, int(args.imap_port))
+    else:
+        server = imaplib.IMAP4(args.imap_host, int(args.imap_port))
+        server.starttls()
+    server.login(args.imap_username, args.imap_password)
+
+    stats = {'uploaded': 0, 'duplicates': 0, 'errors': 0}
+    try:
+        _, folders_data = server.list()
+        folders = parse_folders(folders_data or [])
+        if args.imap_folder:
+            wanted = args.imap_folder.strip()
+            folders = [f for f in folders if f['path'] == wanted]
+            if not folders:
+                print(f"⚠️ Cartella {wanted} non trovata")
+                return
+
+        for folder in folders:
+            folder_path = folder['path']
+            print(f"\n📁 Folder: {folder_path}")
+            try:
+                server.select(folder_path)
+            except Exception:
+                server.select(f'"{folder_path}"')
+            _, search_data = server.search(None, 'ALL')
+            all_uids = search_data[0].split() if search_data and search_data[0] else []
+            if args.max_messages and args.max_messages > 0:
+                all_uids = all_uids[-int(args.max_messages):]
+            print(f"  📥 Da inviare: {len(all_uids)}")
+
+            for uid in all_uids:
+                try:
+                    _, msg_data = server.uid('fetch', uid, '(RFC822)')
+                    if not msg_data or not msg_data[0]:
+                        continue
+                    raw_email = msg_data[0][1]
+                    msg = email.message_from_bytes(raw_email, policy=email.policy.default)
+
+                    subject = msg.get('Subject', '')
+                    sender = msg.get('From', '')
+                    recipient = msg.get('To', '')
+                    cc = msg.get('Cc', '')
+                    bcc = msg.get('Bcc', '')
+                    sender_email = extract_email(sender)
+                    sender_name = extract_name(sender)
+                    date_str = msg.get('Date', '')
+                    try:
+                        parsed_date = email.utils.parsedate_to_datetime(date_str)
+                        sent_date = parsed_date.strftime('%Y-%m-%d %H:%M:%S')
+                    except Exception:
+                        sent_date = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+                    body_plain, body_html = extract_body(msg)
+
+                    attachments_payload = []
+                    for part in msg.walk():
+                        if not is_attachment_part(part):
+                            continue
+                        data = part.get_payload(decode=True) or b''
+                        filename = part.get_filename() or 'attachment.bin'
+                        attachments_payload.append({
+                            'filename_encrypted': crypto.encrypt_text(filename),
+                            'mime_type': part.get_content_type(),
+                            'size': len(data),
+                            'file_cipher_b64': crypto.encrypt_attachment_bytes_for_upload(data),
+                            'content_id': normalize_content_id(part.get('Content-ID', '')),
+                            'content_disposition': (part.get_content_disposition() or '').strip().lower() or None
+                        })
+
+                    payload = {
+                        'mailbox_id': mailbox_id,
+                        'folder_path': folder_path,
+                        'folder_name': folder['name'],
+                        'uid': uid.decode(),
+                        'subject_encrypted': crypto.encrypt_text(subject),
+                        'sender_encrypted': crypto.encrypt_text(sender_name),
+                        'sender_email_encrypted': crypto.encrypt_text(sender_email),
+                        'recipient_encrypted': crypto.encrypt_text(recipient),
+                        'cc_encrypted': crypto.encrypt_text(cc),
+                        'bcc_encrypted': crypto.encrypt_text(bcc),
+                        'body_plain_encrypted': crypto.encrypt_text(body_plain),
+                        'body_html_encrypted': crypto.encrypt_text(body_html),
+                        'sent_date': sent_date,
+                        'size': len(raw_email),
+                        'has_attachments': len(attachments_payload) > 0,
+                        'attachments': attachments_payload
+                    }
+
+                    result = uploader.upload_message(payload)
+                    if result.get('duplicate'):
+                        stats['duplicates'] += 1
+                    else:
+                        stats['uploaded'] += 1
+                except Exception as exc:
+                    stats['errors'] += 1
+                    print(f"  ❌ UID {uid.decode()}: {exc}")
+    finally:
+        server.logout()
+
+    print("\n📊 Blind upload completato")
+    print(f"   Nuovi: {stats['uploaded']}")
+    print(f"   Duplicati: {stats['duplicates']}")
+    print(f"   Errori: {stats['errors']}")
+
+
 def main():
     """Main entry point - auto-sync all mailboxes without user input"""
     print("=" * 60)
     print("Paprica IMAP Sync Tool - Python Edition")
+    parser = argparse.ArgumentParser(description='Paprica IMAP sync')
+    parser.add_argument('--token', default=(os.getenv('MAILARCHIVE_SYNC_TOKEN', '') or os.getenv('MAILARCHIVE_CRON_TOKEN', '')).strip(), help='Token API (consigliato, evita password)')
+    parser.add_argument('--allow-password-auth', action='store_true', default=os.getenv('MAILARCHIVE_ALLOW_PASSWORD_AUTH', '').strip().lower() in ('1', 'true', 'yes', 'on'), help='Abilita fallback con password utente')
+    parser.add_argument('--blind-upload-url', default=(os.getenv('PAPRICA_BLIND_UPLOAD_URL', '') or '').strip(), help='Endpoint HTTPS di blind-upload.php')
+    parser.add_argument('--api-token', default=(os.getenv('PAPRICA_API_TOKEN', '') or '').strip(), help='Token API per blind-upload')
+    parser.add_argument('--mailbox-id', type=int, default=int((os.getenv('PAPRICA_MAILBOX_ID', '0') or '0')), help='ID mailbox target già configurata su Paprica')
+    parser.add_argument('--imap-host', default=(os.getenv('PAPRICA_IMAP_HOST', '') or '').strip(), help='Host IMAP esterno')
+    parser.add_argument('--imap-port', type=int, default=int((os.getenv('PAPRICA_IMAP_PORT', '993') or '993')), help='Porta IMAP')
+    parser.add_argument('--imap-username', default=(os.getenv('PAPRICA_IMAP_USERNAME', '') or '').strip(), help='Username IMAP')
+    parser.add_argument('--imap-password', default=(os.getenv('PAPRICA_IMAP_PASSWORD', '') or '').strip(), help='Password IMAP')
+    parser.add_argument('--imap-ssl', action='store_true', default=os.getenv('PAPRICA_IMAP_SSL', '1').strip().lower() in ('1', 'true', 'yes', 'on'), help='Usa IMAP SSL')
+    parser.add_argument('--imap-folder', default=(os.getenv('PAPRICA_IMAP_FOLDER', '') or '').strip(), help='Limita sync a una cartella IMAP')
+    parser.add_argument('--max-messages', type=int, default=int((os.getenv('PAPRICA_MAX_MESSAGES', '0') or '0')), help='Limita gli ultimi N messaggi per cartella')
+    parser.add_argument('--recipient-public-key-b64', default=(os.getenv('PAPRICA_RECIPIENT_PUBLIC_KEY_B64', '') or '').strip(), help='Chiave pubblica X25519 (base64) usata per cifrare')
+    args = parser.parse_args()
+
     print("Auto-sync all configured mailboxes")
     print("=" * 60)
+
+    if args.blind_upload_url:
+        run_external_blind_sync(args)
+        return
+
+    if read_bool_env('PAPRICA_BLIND_STORAGE_ENABLED', True):
+        print("❌ Modalità blind storage attiva: sync server-side disabilitato")
+        print("   Per riabilitare temporaneamente: PAPRICA_BLIND_STORAGE_ENABLED=0")
+        sys.exit(4)
     
     # Configuration
     DB_PATH = 'data/mailarchive.db'
@@ -572,26 +948,58 @@ def main():
     
     print(f"\n📂 Opening database: {DB_PATH}")
     
-    # Connect to database to get users
+    if args.token:
+        token_db = Database(DB_PATH, CryptoManager(b'\x00' * 32))
+        user = token_db.verify_cron_sync_token(args.token)
+        token_db.conn.close()
+        if not user:
+            print("❌ Token non valido o scaduto")
+            sys.exit(1)
+
+        user_id = user['id']
+        username = user['username']
+        encryption_key = user['encryption_key']
+        print(f"🔐 Token valido per utente: {username}")
+        crypto = CryptoManager(encryption_key)
+        db = Database(DB_PATH, crypto)
+        mailboxes = db.get_mailboxes(user_id)
+        if not mailboxes:
+            print(f"⚠️  No mailboxes found for {username}")
+            sys.exit(0)
+        print(f"📬 Found {len(mailboxes)} mailbox(es)")
+        sync = IMAPSync(db, crypto, ATTACHMENTS_DIR)
+        for mailbox in mailboxes:
+            if mailbox['type'] != 'imap':
+                print(f"⏭️  Skipping {mailbox['name']} (not IMAP)")
+                continue
+            sync.sync_mailbox(mailbox, max_workers=5)
+        print(f"\n📊 Stats for {username}:")
+        print(f"   Messages: {sync.stats['messages_synced']}")
+        print(f"   Attachments: {sync.stats['attachments_saved']}")
+        if sync.stats['errors'] > 0:
+            print(f"   Errors: {sync.stats['errors']}")
+        print("\n" + "=" * 60)
+        print("✅ All sync completed!")
+        print("=" * 60)
+        return
+
+    if not args.allow_password_auth:
+        print("❌ Modalità rigorosa attiva: passa --token oppure imposta MAILARCHIVE_SYNC_TOKEN/MAILARCHIVE_CRON_TOKEN")
+        print("   Per fallback manuale con password usa --allow-password-auth")
+        sys.exit(2)
+
     temp_conn = sqlite3.connect(DB_PATH)
     temp_conn.row_factory = sqlite3.Row
-    
-    # Get all users
     cursor = temp_conn.execute('SELECT id, username, encryption_key FROM users')
     users = cursor.fetchall()
     temp_conn.close()
-    
+
     if not users:
         print("❌ No users found in database")
         sys.exit(1)
-    
+
     print(f"👤 Found {len(users)} user(s)")
-    
-    # For each user, we need to get their encryption key
-    # Since we can't decrypt without the password, we'll need to ask for it
-    # OR use a stored key if available
-    
-    # For now, ask once per user
+
     for user_row in users:
         user_id = user_row['id']
         username = user_row['username']
@@ -628,7 +1036,7 @@ def main():
             continue
         
         # Get encryption key
-        encryption_key = base64.b64decode(auth_row['encryption_key'])
+        encryption_key = unwrap_user_key(auth_row['encryption_key'])
         
         # Initialize crypto
         crypto = CryptoManager(encryption_key)

@@ -10,6 +10,9 @@ if (Config::USE_LAYERED_CRYPTOGRAPHY) {
 
 session_start();
 Config::init();
+header('Cache-Control: no-store, no-cache, must-revalidate, max-age=0');
+header('Pragma: no-cache');
+header('Expires: 0');
 
 $message = '';
 $messageType = '';
@@ -27,10 +30,34 @@ if (!empty($missingExtensions)) {
     $messageType = 'error';
 }
 
+if ($_SERVER['REQUEST_METHOD'] === 'GET' && (string)($_GET['action'] ?? '') === 'generate_signing_key') {
+    header('Content-Type: application/json; charset=utf-8');
+    if (!empty($missingExtensions)) {
+        echo json_encode(['ok' => false, 'error' => 'Estensioni PHP mancanti per la generazione chiavi'], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+        exit;
+    }
+    try {
+        $keypair = sodium_crypto_sign_keypair();
+        $publicKey = sodium_crypto_sign_publickey($keypair);
+        $privateKey = sodium_crypto_sign_secretkey($keypair);
+        echo json_encode([
+            'ok' => true,
+            'publicKeyB64' => base64_encode($publicKey),
+            'privateKeyB64' => base64_encode($privateKey),
+            'algorithm' => 'ed25519-raw'
+        ], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+        exit;
+    } catch (Throwable $e) {
+        echo json_encode(['ok' => false, 'error' => 'Generazione chiave non riuscita'], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+        exit;
+    }
+}
+
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && empty($missingExtensions)) {
     $username = $_POST['username'] ?? '';
     $password = $_POST['password'] ?? '';
     $confirmPassword = $_POST['confirm_password'] ?? '';
+    $signingPublicKey = trim((string)($_POST['signing_public_key'] ?? ''));
     
     if (empty($username) || empty($password)) {
         $message = 'Compila tutti i campi';
@@ -41,10 +68,17 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && empty($missingExtensions)) {
     } elseif (strlen($password) < 8) {
         $message = 'La password deve essere almeno di 8 caratteri';
         $messageType = 'error';
+    } elseif ($signingPublicKey === '') {
+        $message = 'Genera la chiave privata locale prima di creare l’account';
+        $messageType = 'error';
     } else {
         try {
+            $decodedPublicKey = base64_decode($signingPublicKey, true);
+            if ($decodedPublicKey === false || strlen($decodedPublicKey) !== SODIUM_CRYPTO_SIGN_PUBLICKEYBYTES) {
+                throw new RuntimeException('Chiave pubblica non valida');
+            }
             $db = new Database(Config::DB_PATH);
-            $userId = $db->createUser($username, $password);
+            $userId = $db->createUser($username, $password, $signingPublicKey);
             
             $message = 'Utente creato con successo! Ora puoi effettuare il login.';
             $messageType = 'success';
@@ -126,6 +160,18 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && empty($missingExtensions)) {
             font-size: 14px;
             transition: border-color 0.3s;
         }
+
+        textarea {
+            width: 100%;
+            padding: 12px;
+            border: 2px solid #ddd;
+            border-radius: 6px;
+            font-size: 12px;
+            transition: border-color 0.3s;
+            font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;
+            min-height: 120px;
+            resize: vertical;
+        }
         
         input:focus {
             outline: none;
@@ -192,6 +238,38 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && empty($missingExtensions)) {
         .back-link:hover {
             text-decoration: underline;
         }
+
+        .row {
+            display: flex;
+            gap: 10px;
+        }
+
+        .btn-secondary {
+            background: #f3f4f6;
+            color: #111827;
+            border: 1px solid #d1d5db;
+            margin-top: 10px;
+        }
+
+        .key-status {
+            font-size: 12px;
+            margin-top: 8px;
+            color: #374151;
+        }
+
+        .checkbox-label {
+            display: flex;
+            align-items: flex-start;
+            gap: 8px;
+            font-size: 13px;
+            color: #374151;
+            line-height: 1.4;
+        }
+
+        .checkbox-label input {
+            width: auto;
+            margin-top: 2px;
+        }
     </style>
 </head>
 <body>
@@ -229,10 +307,145 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && empty($missingExtensions)) {
                 <label for="confirm_password">Conferma Password</label>
                 <input type="password" id="confirm_password" name="confirm_password" required>
             </div>
+            <div class="form-group">
+                <label for="private_key_preview">Chiave privata locale (salvala offline)</label>
+                <textarea id="private_key_preview" readonly placeholder="Clicca 'Genera chiave privata'"></textarea>
+                <button type="button" class="btn btn-secondary" id="generate_key_btn">Genera chiave privata</button>
+                <div class="key-status" id="key_status">Nessuna chiave generata</div>
+                <input type="hidden" id="signing_public_key" name="signing_public_key" value="">
+            </div>
+            <div class="form-group">
+                <label class="checkbox-label" for="saved_private_key">
+                    <input type="checkbox" id="saved_private_key" name="saved_private_key" value="1" required>
+                    <span>Confermo di aver salvato la chiave privata. Senza questa chiave non posso completare il login sicuro.</span>
+                </label>
+            </div>
             <button type="submit" class="btn">Crea Account</button>
         </form>
         
         <a href="login.php" class="back-link">← Torna al Login</a>
     </div>
+    <script src="assets/vendor/nacl-fast.min.js"></script>
+    <script>
+        const form = document.querySelector('form');
+        const generateBtn = document.getElementById('generate_key_btn');
+        const keyStatus = document.getElementById('key_status');
+        const privateKeyPreview = document.getElementById('private_key_preview');
+        const signingPublicKey = document.getElementById('signing_public_key');
+        const savedPrivateKey = document.getElementById('saved_private_key');
+
+        function arrayBufferToBase64(buffer) {
+            const bytes = new Uint8Array(buffer);
+            let binary = '';
+            for (let i = 0; i < bytes.length; i += 1) {
+                binary += String.fromCharCode(bytes[i]);
+            }
+            return btoa(binary);
+        }
+
+        async function ensureNaclReady() {
+            if (window.nacl && typeof window.nacl.sign?.keyPair === 'function') {
+                return;
+            }
+            throw new Error('Libreria crittografica locale non disponibile');
+        }
+
+        async function generateSigningKeyWithWebCrypto() {
+            if (!window.crypto || !window.crypto.subtle) {
+                throw new Error('WebCrypto non disponibile');
+            }
+            const keyPair = await window.crypto.subtle.generateKey({ name: 'Ed25519' }, true, ['sign', 'verify']);
+            const publicRaw = await window.crypto.subtle.exportKey('raw', keyPair.publicKey);
+            const privatePkcs8 = await window.crypto.subtle.exportKey('pkcs8', keyPair.privateKey);
+            return { publicKeyB64: arrayBufferToBase64(publicRaw), privateKeyB64: arrayBufferToBase64(privatePkcs8), algorithm: 'ed25519-pkcs8' };
+        }
+
+        function generateSigningKeyWithNacl() {
+            if (!window.nacl || typeof window.nacl.sign?.keyPair !== 'function') {
+                throw new Error('TweetNaCl non disponibile');
+            }
+            const keyPair = window.nacl.sign.keyPair();
+            return {
+                publicKeyB64: btoa(String.fromCharCode(...keyPair.publicKey)),
+                privateKeyB64: btoa(String.fromCharCode(...keyPair.secretKey)),
+                algorithm: 'ed25519-raw'
+            };
+        }
+
+        async function generateSigningKeyOnServer() {
+            const response = await fetch('setup.php?action=generate_signing_key', {
+                method: 'GET',
+                headers: { 'Accept': 'application/json' }
+            });
+            const payload = await response.json();
+            if (!response.ok || !payload?.ok) {
+                throw new Error(payload?.error ? String(payload.error) : 'Generazione chiave server non riuscita');
+            }
+            return {
+                publicKeyB64: String(payload.publicKeyB64 || ''),
+                privateKeyB64: String(payload.privateKeyB64 || ''),
+                algorithm: String(payload.algorithm || 'ed25519-raw')
+            };
+        }
+
+        async function generateSigningKey() {
+            try {
+                return await generateSigningKeyWithWebCrypto();
+            } catch (webCryptoError) {
+                try {
+                    await ensureNaclReady();
+                    return generateSigningKeyWithNacl();
+                } catch (naclError) {
+                    return generateSigningKeyOnServer();
+                }
+            }
+        }
+
+        function downloadPrivateKey(content) {
+            const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
+            const url = URL.createObjectURL(blob);
+            const anchor = document.createElement('a');
+            anchor.href = url;
+            anchor.download = 'paprica-private-key.txt';
+            document.body.appendChild(anchor);
+            anchor.click();
+            document.body.removeChild(anchor);
+            URL.revokeObjectURL(url);
+        }
+
+        generateBtn.addEventListener('click', async () => {
+            generateBtn.disabled = true;
+            keyStatus.textContent = 'Generazione chiave in corso...';
+            try {
+                const generated = await generateSigningKey();
+                signingPublicKey.value = generated.publicKeyB64;
+                privateKeyPreview.value = generated.privateKeyB64;
+                const sourceLabel = generated.algorithm === 'ed25519-pkcs8'
+                    ? 'WebCrypto'
+                    : (generated.algorithm === 'ed25519-raw' ? 'compatibilità estesa' : 'fallback');
+                keyStatus.textContent = 'Chiave generata (' + sourceLabel + '). Salvala ora in un posto sicuro.';
+                savedPrivateKey.checked = false;
+                downloadPrivateKey(generated.privateKeyB64);
+            } catch (error) {
+                keyStatus.textContent = 'Errore generazione chiave: ' + error.message;
+                signingPublicKey.value = '';
+                privateKeyPreview.value = '';
+            } finally {
+                generateBtn.disabled = false;
+            }
+        });
+
+        form.addEventListener('submit', (event) => {
+            if (!signingPublicKey.value) {
+                event.preventDefault();
+                keyStatus.textContent = 'Genera la chiave privata prima di creare l’account.';
+                return;
+            }
+            if (!savedPrivateKey.checked) {
+                event.preventDefault();
+                keyStatus.textContent = 'Conferma di aver salvato la chiave privata.';
+            }
+        });
+    </script>
 </body>
 </html>

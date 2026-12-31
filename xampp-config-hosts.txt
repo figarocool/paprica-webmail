@@ -1,0 +1,5 @@
+# Configurazione Hosts Windows
+# AGGIUNGI QUESTA RIGA AL FILE: C:\Windows\System32\drivers\etc\hosts
+
+127.0.0.1 webmail.example.test
+127.0.0.1 www.webmail.example.test

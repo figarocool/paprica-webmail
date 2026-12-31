@@ -10,6 +10,9 @@ if (Config::USE_LAYERED_CRYPTOGRAPHY) {
 }
 
 session_start();
+header('Cache-Control: no-store, no-cache, must-revalidate, max-age=0');
+header('Pragma: no-cache');
+header('Expires: 0');
 $page = $_GET['page'] ?? 'mailbox';
 $page = $page === 'dashboard' ? 'mailbox' : $page;
 $userId = (int)($_SESSION['user_id'] ?? 0);
@@ -19,6 +22,7 @@ $smtpAccounts = [];
 $bootError = null;
 $editingMailbox = null;
 $editingSmtp = null;
+$clientCryptoKeyB64 = '';
 $statsDataset = [
     'messages_total' => 0,
     'senders' => [],
@@ -49,6 +53,9 @@ try {
             header('Location: login.php?session=expired');
             exit;
         }
+    }
+    if (!Config::BLIND_STORAGE_ENABLED && isset($_SESSION['crypto_manager']) && method_exists($_SESSION['crypto_manager'], 'exportClientKeyB64')) {
+        $clientCryptoKeyB64 = (string)$_SESSION['crypto_manager']->exportClientKeyB64();
     }
     
     if (Config::ANTI_DEBUG_ENABLED) {
@@ -117,6 +124,10 @@ try {
         $redirectMailboxId = max(0, (int)($_POST['redirect_mailbox_id'] ?? ($_GET['id'] ?? 0)));
         $redirectFolderId = max(0, (int)($_POST['redirect_folder_id'] ?? ($_GET['folder'] ?? 0)));
         $redirectQuery = trim((string)($_POST['redirect_query'] ?? ''));
+        $redirectFilter = trim((string)($_POST['redirect_filter'] ?? ($_GET['filter'] ?? 'all')));
+        if (!in_array($redirectFilter, ['all', 'read', 'unread', 'attachments'], true)) {
+            $redirectFilter = 'all';
+        }
         $redirectPageNumber = max(1, (int)($_POST['redirect_mpage'] ?? 1));
         $redirectParams = ['page' => 'mailbox'];
         if ($redirectMailboxId > 0) {
@@ -127,6 +138,9 @@ try {
         }
         if ($redirectQuery !== '') {
             $redirectParams['q'] = $redirectQuery;
+        }
+        if ($redirectFilter !== 'all') {
+            $redirectParams['filter'] = $redirectFilter;
         }
         if ($redirectPageNumber > 1) {
             $redirectParams['mpage'] = (string)$redirectPageNumber;
@@ -199,7 +213,7 @@ try {
             if ($statsAjax === 'messages') {
                 $limit = max(100, min(4000, (int)($_GET['limit'] ?? 1500)));
                 $offset = max(0, (int)($_GET['offset'] ?? 0));
-                $rows = $db->getStatsMessagesBatchForUser($userId, $limit, $offset);
+                $rows = $db->getStatsMessagesBatchCipherForUser($userId, $limit, $offset);
                 echo json_encode([
                     'ok' => true,
                     'offset' => $offset,
@@ -213,7 +227,7 @@ try {
             if ($statsAjax === 'attachments') {
                 $limit = max(100, min(4000, (int)($_GET['limit'] ?? 1500)));
                 $offset = max(0, (int)($_GET['offset'] ?? 0));
-                $rows = $db->getStatsAttachmentsBatchForUser($userId, $limit, $offset);
+                $rows = $db->getStatsAttachmentsBatchCipherForUser($userId, $limit, $offset);
                 echo json_encode([
                     'ok' => true,
                     'offset' => $offset,
@@ -780,6 +794,92 @@ try {
             margin-bottom: 8px;
         }
 
+        .message-quick-filters {
+            display: flex;
+            gap: 8px;
+            flex-wrap: wrap;
+            align-items: center;
+        }
+
+        .message-filter-pill {
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            border-radius: 999px;
+            padding: 5px 11px;
+            border: 1px solid transparent;
+            color: #ffffff;
+            font-size: 12px;
+            text-decoration: none;
+            transition: all .18s ease;
+        }
+
+        .message-filter-pill:hover {
+            transform: translateY(-1px);
+        }
+
+        .message-filter-pill.active {
+            box-shadow: 0 0 0 2px rgba(255, 255, 255, .22);
+        }
+
+        .message-filter-pill--all {
+            background: #243147;
+            border-color: #394c6b;
+        }
+
+        .message-filter-pill--all.active {
+            background: #1d4ed8;
+            border-color: #1d4ed8;
+        }
+
+        .message-filter-pill--read {
+            background: #1f5f46;
+            border-color: #2f8f69;
+        }
+
+        .message-filter-pill--read.active {
+            background: #16a34a;
+            border-color: #16a34a;
+        }
+
+        .message-filter-pill--unread {
+            background: #6d4f16;
+            border-color: #9a7424;
+        }
+
+        .message-filter-pill--unread.active {
+            background: #d97706;
+            border-color: #d97706;
+        }
+
+        .message-filter-pill--attachments {
+            background: #5a2d85;
+            border-color: #7e44b3;
+        }
+
+        .message-filter-pill--attachments.active {
+            background: #9333ea;
+            border-color: #9333ea;
+        }
+
+        .message-header-meta {
+            margin-left: auto;
+            display: inline-flex;
+            align-items: center;
+            gap: 10px;
+            flex-wrap: wrap;
+            justify-content: flex-end;
+        }
+
+        .message-header-count {
+            font-size: 12px;
+            color: #6b7280;
+        }
+
+        .mail-list-item.unread .mail-item-subject {
+            font-weight: 700;
+        }
+
         .mail-pagination {
             margin-top: 10px;
             display: flex;
@@ -1060,7 +1160,7 @@ try {
                 <a href="?page=attachments" class="<?= $page == 'attachments' ? 'active' : '' ?>">Allegati</a>
                 <a href="?page=stats" class="<?= $page == 'stats' ? 'active' : '' ?>">Statistiche</a>
                 <a href="?page=settings" class="<?= $page == 'settings' ? 'active' : '' ?>">Impostazioni</a>
-                <a href="logout.php" class="btn btn-danger">Logout</a>
+                <a href="logout.php" class="btn btn-danger" id="logoutLink">Logout</a>
             </div>
         </div>
 
@@ -1190,29 +1290,69 @@ try {
             $isTrashFolderView = str_contains($activeFolderName, 'trash') || str_contains($activeFolderPath, 'trash') || str_contains($activeFolderName, 'cestino') || str_contains($activeFolderPath, 'cestino') || str_contains($activeFolderName, 'deleted') || str_contains($activeFolderPath, 'deleted');
             $canClearCurrentFolder = $folderId > 0 && ($isSpamFolderView || $isTrashFolderView);
             $searchQuery = trim((string)($_GET['q'] ?? ''));
+            $messageFilter = trim((string)($_GET['filter'] ?? 'all'));
+            if (!in_array($messageFilter, ['all', 'read', 'unread', 'attachments'], true)) {
+                $messageFilter = 'all';
+            }
             $messagesPerPage = 10;
             $messagePage = max(1, (int)($_GET['mpage'] ?? 1));
+            if ($searchQuery !== '') {
+                $messagesPerPage = 100000;
+                $messagePage = 1;
+            }
             $messagesTotal = 0;
             $messagesTotalPages = 1;
             $messages = [];
+            $messageReadLookup = [];
 
             if ($folderId > 0) {
-                if ($searchQuery !== '') {
-                    $messagesTotal = $db->countSearchMessagesInFolder($folderId, $searchQuery);
-                } else {
-                    $messagesTotal = $db->countMessagesInFolder($folderId);
+                $candidateMessages = $db->getMessagesForListCipher($folderId, 100000, 0);
+
+                $candidateMessageIds = array_map(fn($m) => (int)($m['id'] ?? 0), $candidateMessages);
+                $candidateReadLookup = $db->getMessageReadLookupForUser($userId, $candidateMessageIds);
+                if ($messageFilter !== 'all') {
+                    $candidateMessages = array_values(array_filter($candidateMessages, static function(array $item) use ($messageFilter, $candidateReadLookup): bool {
+                        $itemId = (int)($item['id'] ?? 0);
+                        if ($messageFilter === 'read') {
+                            return !empty($candidateReadLookup[$itemId]);
+                        }
+                        if ($messageFilter === 'unread') {
+                            return empty($candidateReadLookup[$itemId]);
+                        }
+                        if ($messageFilter === 'attachments') {
+                            return !empty($item['has_attachments']);
+                        }
+                        return true;
+                    }));
                 }
 
+                $messagesTotal = count($candidateMessages);
                 $messagesTotalPages = max(1, (int)ceil($messagesTotal / $messagesPerPage));
                 if ($messagePage > $messagesTotalPages) {
                     $messagePage = $messagesTotalPages;
                 }
 
-                $messagesOffset = ($messagePage - 1) * $messagesPerPage;
                 if ($searchQuery !== '') {
-                    $messages = $db->searchMessagesInFolder($folderId, $searchQuery, $messagesPerPage, $messagesOffset);
+                    $messages = $candidateMessages;
                 } else {
-                    $messages = $db->getMessagesForList($folderId, $messagesPerPage, $messagesOffset);
+                    $messagesOffset = ($messagePage - 1) * $messagesPerPage;
+                    $messages = array_slice($candidateMessages, $messagesOffset, $messagesPerPage);
+                }
+                $messageReadLookup = $db->getMessageReadLookupForUser($userId, array_map(fn($m) => (int)($m['id'] ?? 0), $messages));
+            }
+
+            $messageId = (int)($_GET['message'] ?? 0);
+            if ($messageId > 0) {
+                $db->markMessageReadForUser($messageId, $userId);
+                $messageReadLookup[$messageId] = true;
+            }
+
+            if ($messageFilter === 'unread' && $messageId > 0) {
+                $messages = array_values(array_filter($messages, static fn(array $item): bool => (int)($item['id'] ?? 0) !== $messageId));
+                $messagesTotal = max(0, $messagesTotal - 1);
+                $messagesTotalPages = max(1, (int)ceil($messagesTotal / $messagesPerPage));
+                if ($messagePage > $messagesTotalPages) {
+                    $messagePage = $messagesTotalPages;
                 }
             }
 
@@ -1224,19 +1364,27 @@ try {
             if ($searchQuery !== '') {
                 $mailboxBaseParams['q'] = $searchQuery;
             }
+            if ($messageFilter !== 'all') {
+                $mailboxBaseParams['filter'] = $messageFilter;
+            }
             if ($messagePage > 1) {
                 $mailboxBaseParams['mpage'] = $messagePage;
             }
 
-            $messageId = (int)($_GET['message'] ?? 0);
             $messageIds = array_map(fn($m) => (int)$m['id'], $messages);
             $attachmentPresenceMap = $db->getAttachmentPresenceForMessages($userId, $messageIds);
             if ($messageId > 0 && !in_array($messageId, $messageIds, true)) {
                 $messageId = 0;
             }
-            $message = $messageId > 0 ? $db->getMessage($messageId) : null;
-            $attachments = $message ? $db->getAttachments($messageId) : [];
+            $message = $messageId > 0 ? $db->getMessageCipherForUser($messageId, $userId) : null;
+            $attachments = $message ? $db->getAttachmentsForMessageCipherForUser($messageId, $userId) : [];
             $hasSmtp = !empty($smtpAccounts);
+            $filterLabels = [
+                'all' => 'Tutte',
+                'read' => 'Lette',
+                'unread' => 'Non lette',
+                'attachments' => 'Ha allegati'
+            ];
             ?>
             <?php if (isset($_GET['sent'])): ?>
                 <div class="alert alert-success">Email inviata con successo.</div>
@@ -1304,31 +1452,53 @@ try {
                 <div class="pane">
                     <div class="pane-header">
                         <div class="pane-title">Messaggi</div>
-                        <span style="font-size:12px; color:#6b7280;"><?= $messagesTotal ?> email</span>
-                        <?php if ($canClearCurrentFolder): ?>
-                            <form method="POST" action="index.php" style="display:inline-flex; margin-left:auto;">
-                                <input type="hidden" name="mailbox_action" value="clear_special_folder">
-                                <input type="hidden" name="folder_id" value="<?= (int)$folderId ?>">
-                                <input type="hidden" name="redirect_mailbox_id" value="<?= (int)$mailboxId ?>">
-                                <input type="hidden" name="redirect_folder_id" value="<?= (int)$folderId ?>">
-                                <input type="hidden" name="redirect_query" value="<?= htmlspecialchars($searchQuery, ENT_QUOTES) ?>">
-                                <input type="hidden" name="redirect_mpage" value="<?= (int)$messagePage ?>">
-                                <button type="submit" class="btn btn-danger" onclick="return confirm('Svuotare definitivamente questa cartella?');">Svuota cartella</button>
-                            </form>
-                        <?php endif; ?>
+                        <div class="message-header-meta">
+                            <div class="message-quick-filters">
+                                <?php foreach ($filterLabels as $filterKey => $filterLabel):
+                                    $filterParams = [
+                                        'page' => 'mailbox',
+                                        'id' => (int)$mailboxId,
+                                        'folder' => (int)$folderId
+                                    ];
+                                    if ($searchQuery !== '') {
+                                        $filterParams['q'] = $searchQuery;
+                                    }
+                                    if ($filterKey !== 'all') {
+                                        $filterParams['filter'] = $filterKey;
+                                    }
+                                ?>
+                                    <a class="message-filter-pill message-filter-pill--<?= htmlspecialchars($filterKey) ?> mail-list-nav-link <?= $messageFilter === $filterKey ? 'active' : '' ?>" href="?<?= http_build_query($filterParams) ?>"><?= $filterLabel ?></a>
+                                <?php endforeach; ?>
+                            </div>
+                            <span class="message-header-count"><?= $messagesTotal ?> email</span>
+                            <?php if ($canClearCurrentFolder): ?>
+                                <form method="POST" action="index.php" style="display:inline-flex;">
+                                    <input type="hidden" name="mailbox_action" value="clear_special_folder">
+                                    <input type="hidden" name="folder_id" value="<?= (int)$folderId ?>">
+                                    <input type="hidden" name="redirect_mailbox_id" value="<?= (int)$mailboxId ?>">
+                                    <input type="hidden" name="redirect_folder_id" value="<?= (int)$folderId ?>">
+                                    <input type="hidden" name="redirect_query" value="<?= htmlspecialchars($searchQuery, ENT_QUOTES) ?>">
+                                    <input type="hidden" name="redirect_filter" value="<?= htmlspecialchars($messageFilter, ENT_QUOTES) ?>">
+                                    <input type="hidden" name="redirect_mpage" value="<?= (int)$messagePage ?>">
+                                    <button type="submit" class="btn btn-danger" onclick="return confirm('Svuotare definitivamente questa cartella?');">Svuota cartella</button>
+                                </form>
+                            <?php endif; ?>
+                        </div>
                     </div>
                     <div class="pane-content">
                         <form id="messageSearchForm" class="message-search-form" method="GET" action="index.php">
                             <input type="hidden" name="page" value="mailbox">
                             <input type="hidden" name="id" value="<?= (int)$mailboxId ?>">
                             <input type="hidden" name="folder" value="<?= (int)$folderId ?>">
+                            <input type="hidden" name="filter" value="<?= htmlspecialchars($messageFilter, ENT_QUOTES) ?>">
                             <input type="search" name="q" class="message-search-input" value="<?= htmlspecialchars($searchQuery) ?>" placeholder="Cerca per oggetto o mittente">
                             <button type="submit" class="btn">Cerca</button>
                             <?php if ($searchQuery !== ''): ?>
                                 <a class="btn btn-danger mail-list-nav-link" href="?<?= http_build_query([
                                     'page' => 'mailbox',
                                     'id' => (int)$mailboxId,
-                                    'folder' => (int)$folderId
+                                    'folder' => (int)$folderId,
+                                    'filter' => $messageFilter
                                 ]) ?>">Reset</a>
                             <?php endif; ?>
                         </form>
@@ -1336,6 +1506,9 @@ try {
                             Pagina <?= $messagePage ?> di <?= $messagesTotalPages ?>
                             <?php if ($searchQuery !== ''): ?>
                                 · ricerca: "<?= htmlspecialchars($searchQuery) ?>"
+                            <?php endif; ?>
+                            <?php if ($messageFilter !== 'all'): ?>
+                                · filtro: <?= htmlspecialchars($filterLabels[$messageFilter] ?? $messageFilter) ?>
                             <?php endif; ?>
                         </div>
                         <?php if (empty($messages)): ?>
@@ -1347,11 +1520,12 @@ try {
                                 $messageLinkParams['message'] = (int)$messageItem['id'];
                                 $itemMessageId = (int)$messageItem['id'];
                                 $hasAttachments = !empty($messageItem['has_attachments']) || !empty($attachmentPresenceMap[$itemMessageId]);
+                                $isRead = !empty($messageReadLookup[$itemMessageId]);
                                 ?>
-                                <a class="mail-list-item <?= ((int)$messageId === (int)$messageItem['id']) ? 'active' : '' ?>"
+                                <a class="mail-list-item <?= ((int)$messageId === (int)$messageItem['id']) ? 'active' : '' ?> <?= $isRead ? 'read' : 'unread' ?>"
                                    href="?<?= http_build_query($messageLinkParams) ?>">
-                                    <div class="mail-item-subject"><?= htmlspecialchars($messageItem['subject'] ?: 'Senza oggetto') ?></div>
-                                    <div class="mail-item-from"><?= htmlspecialchars($messageItem['sender_email']) ?></div>
+                                    <div class="mail-item-subject mail-dec-field" data-enc-value="<?= htmlspecialchars((string)($messageItem['subject'] ?? ''), ENT_QUOTES) ?>">Senza oggetto</div>
+                                    <div class="mail-item-from mail-dec-field" data-enc-value="<?= htmlspecialchars((string)($messageItem['sender_email'] ?? ''), ENT_QUOTES) ?>"></div>
                                     <div class="mail-item-date">
                                         <?= date('d/m/Y H:i', strtotime($messageItem['sent_date'])) ?>
                                         <?= $hasAttachments ? ' · 📎' : '' ?>
@@ -1395,6 +1569,7 @@ try {
                                     <input type="hidden" name="redirect_mailbox_id" value="<?= (int)$mailboxId ?>">
                                     <input type="hidden" name="redirect_folder_id" value="<?= (int)$folderId ?>">
                                     <input type="hidden" name="redirect_query" value="<?= htmlspecialchars($searchQuery, ENT_QUOTES) ?>">
+                                    <input type="hidden" name="redirect_filter" value="<?= htmlspecialchars($messageFilter, ENT_QUOTES) ?>">
                                     <input type="hidden" name="redirect_mpage" value="<?= (int)$messagePage ?>">
                                     <button type="submit" class="btn" onclick="return confirm('Spostare il messaggio in Spam?');">Spam</button>
                                 </form>
@@ -1404,6 +1579,7 @@ try {
                                     <input type="hidden" name="redirect_mailbox_id" value="<?= (int)$mailboxId ?>">
                                     <input type="hidden" name="redirect_folder_id" value="<?= (int)$folderId ?>">
                                     <input type="hidden" name="redirect_query" value="<?= htmlspecialchars($searchQuery, ENT_QUOTES) ?>">
+                                    <input type="hidden" name="redirect_filter" value="<?= htmlspecialchars($messageFilter, ENT_QUOTES) ?>">
                                     <input type="hidden" name="redirect_mpage" value="<?= (int)$messagePage ?>">
                                     <button type="submit" class="btn">Cestino</button>
                                 </form>
@@ -1426,29 +1602,27 @@ try {
                         <?php else: ?>
                             <div id="messageMetaData"
                                  data-message-id="<?= (int)$message['id'] ?>"
-                                 data-sender-email="<?= htmlspecialchars((string)$message['sender_email'], ENT_QUOTES) ?>"
-                                 data-recipient="<?= htmlspecialchars((string)$message['recipient'], ENT_QUOTES) ?>"
-                                 data-cc="<?= htmlspecialchars((string)$message['cc'], ENT_QUOTES) ?>"
-                                 data-subject="<?= htmlspecialchars((string)$message['subject'], ENT_QUOTES) ?>"
+                                 data-sender-email-enc="<?= htmlspecialchars((string)$message['sender_email'], ENT_QUOTES) ?>"
+                                 data-recipient-enc="<?= htmlspecialchars((string)$message['recipient'], ENT_QUOTES) ?>"
+                                 data-cc-enc="<?= htmlspecialchars((string)$message['cc'], ENT_QUOTES) ?>"
+                                 data-subject-enc="<?= htmlspecialchars((string)$message['subject'], ENT_QUOTES) ?>"
                                  data-sent-date="<?= htmlspecialchars((string)$message['sent_date'], ENT_QUOTES) ?>"></div>
                             <div class="mail-read-content">
-                                <h2 class="mail-read-title"><?= htmlspecialchars($message['subject'] ?: 'Senza oggetto') ?></h2>
+                                <h2 class="mail-read-title mail-dec-field" data-enc-value="<?= htmlspecialchars((string)($message['subject'] ?? ''), ENT_QUOTES) ?>">Senza oggetto</h2>
                                 <div class="mail-view-meta">
-                                    <div><strong>Da:</strong> <?= htmlspecialchars($message['sender']) ?> &lt;<?= htmlspecialchars($message['sender_email']) ?>&gt;</div>
-                                    <div><strong>A:</strong> <?= htmlspecialchars($message['recipient']) ?></div>
-                                    <?php if (!empty($message['cc'])): ?>
-                                        <div><strong>CC:</strong> <?= htmlspecialchars($message['cc']) ?></div>
-                                    <?php endif; ?>
+                                    <div><strong>Da:</strong> <span class="mail-dec-field" data-enc-value="<?= htmlspecialchars((string)($message['sender'] ?? ''), ENT_QUOTES) ?>"></span> &lt;<span class="mail-dec-field" data-enc-value="<?= htmlspecialchars((string)($message['sender_email'] ?? ''), ENT_QUOTES) ?>"></span>&gt;</div>
+                                    <div><strong>A:</strong> <span class="mail-dec-field" data-enc-value="<?= htmlspecialchars((string)($message['recipient'] ?? ''), ENT_QUOTES) ?>"></span></div>
+                                    <div class="mail-view-cc-row" style="display:none;"><strong>CC:</strong> <span class="mail-dec-field" data-enc-value="<?= htmlspecialchars((string)($message['cc'] ?? ''), ENT_QUOTES) ?>"></span></div>
                                     <div><strong>Data:</strong> <?= date('d/m/Y H:i:s', strtotime($message['sent_date'])) ?></div>
                                 </div>
-                                <?= renderEmailBody($message, $attachments) ?>
+                                <div class="mail-body mail-body-plain mail-dec-body" data-enc-plain="<?= htmlspecialchars((string)($message['body_plain'] ?? ''), ENT_QUOTES) ?>" data-enc-html="<?= htmlspecialchars((string)($message['body_html'] ?? ''), ENT_QUOTES) ?>"></div>
                                 <?php if (!empty($attachments)): ?>
                                     <div class="attachments-box">
                                         <div style="margin-bottom:8px; font-weight:600;">Allegati (<?= count($attachments) ?>)</div>
                                         <?php foreach ($attachments as $att): ?>
                                             <div class="attachment-row">
-                                                <div>📎 <?= htmlspecialchars($att['filename']) ?> (<?= formatSize((int)$att['size']) ?>)</div>
-                                                <a href="download.php?id=<?= (int)$att['id'] ?>" class="btn btn-success">Scarica</a>
+                                                <div>📎 <span class="mail-dec-field" data-enc-value="<?= htmlspecialchars((string)($att['filename'] ?? ''), ENT_QUOTES) ?>"></span> (<?= formatSize((int)$att['size']) ?>)</div>
+                                                <a href="download.php?id=<?= (int)$att['id'] ?>" class="btn btn-success attachment-client-download" data-attachment-id="<?= (int)$att['id'] ?>">Scarica</a>
                                             </div>
                                         <?php endforeach; ?>
                                     </div>
@@ -1508,22 +1682,22 @@ try {
         <?php elseif ($page == 'message'): ?>
             <?php
             $messageId = (int)($_GET['id'] ?? 0);
-            $message = $db->getMessage($messageId);
-            $attachments = $message ? $db->getAttachments($messageId) : [];
+            $message = $db->getMessageCipherForUser($messageId, $userId);
+            $attachments = $message ? $db->getAttachmentsForMessageCipherForUser($messageId, $userId) : [];
             ?>
             <div class="card">
                 <a href="javascript:history.back()" class="btn">← Torna</a>
                 <?php if ($message): ?>
-                    <h2><?= htmlspecialchars($message['subject'] ?: 'Senza oggetto') ?></h2>
-                    <p><strong>Da:</strong> <?= htmlspecialchars($message['sender']) ?> &lt;<?= htmlspecialchars($message['sender_email']) ?>&gt;</p>
-                    <p><strong>A:</strong> <?= htmlspecialchars($message['recipient']) ?></p>
+                    <h2 class="mail-dec-field" data-enc-value="<?= htmlspecialchars((string)($message['subject'] ?? ''), ENT_QUOTES) ?>">Senza oggetto</h2>
+                    <p><strong>Da:</strong> <span class="mail-dec-field" data-enc-value="<?= htmlspecialchars((string)($message['sender'] ?? ''), ENT_QUOTES) ?>"></span> &lt;<span class="mail-dec-field" data-enc-value="<?= htmlspecialchars((string)($message['sender_email'] ?? ''), ENT_QUOTES) ?>"></span>&gt;</p>
+                    <p><strong>A:</strong> <span class="mail-dec-field" data-enc-value="<?= htmlspecialchars((string)($message['recipient'] ?? ''), ENT_QUOTES) ?>"></span></p>
                     <p><strong>Data:</strong> <?= date('d/m/Y H:i:s', strtotime($message['sent_date'])) ?></p>
                     <?php if (!empty($attachments)): ?>
                         <p>📎 <strong>Allegati:</strong> <?= count($attachments) ?> file allegati</p>
                     <?php endif; ?>
                     <hr style="margin: 20px 0;">
 
-                    <?= renderEmailBody($message, $attachments) ?>
+                    <div class="mail-body mail-body-plain mail-dec-body" data-enc-plain="<?= htmlspecialchars((string)($message['body_plain'] ?? ''), ENT_QUOTES) ?>" data-enc-html="<?= htmlspecialchars((string)($message['body_html'] ?? ''), ENT_QUOTES) ?>"></div>
 
                     <?php if (!empty($attachments)): ?>
                         <div class="attachments-box">
@@ -1532,12 +1706,12 @@ try {
                                 <div class="attachment-item">
                                     <div class="attachment-info">
                                         <span class="attachment-icon">📎</span>
-                                        <span class="attachment-name"><?= htmlspecialchars($att['filename']) ?></span>
+                                        <span class="attachment-name mail-dec-field" data-enc-value="<?= htmlspecialchars((string)($att['filename'] ?? ''), ENT_QUOTES) ?>"></span>
                                         <span class="attachment-size">(<?= formatSize((int)$att['size']) ?>)</span>
                                     </div>
                                     <div class="attachment-actions">
-                                        <a href="download.php?id=<?= $att['id'] ?>&inline=1" class="btn" target="_blank">Apri</a>
-                                        <a href="download.php?id=<?= $att['id'] ?>" class="btn btn-success">Scarica</a>
+                                        <a href="download.php?id=<?= $att['id'] ?>&inline=1" class="btn attachment-client-download" data-attachment-id="<?= (int)$att['id'] ?>" data-inline="1">Apri</a>
+                                        <a href="download.php?id=<?= $att['id'] ?>" class="btn btn-success attachment-client-download" data-attachment-id="<?= (int)$att['id'] ?>">Scarica</a>
                                     </div>
                                 </div>
                             <?php endforeach; ?>
@@ -1549,6 +1723,7 @@ try {
             </div>
             
         <?php elseif ($page == 'search'): ?>
+            <?php $searchMessagesCipher = $db->getSearchMessagesCipherForUser($userId, 100000); ?>
             <div class="card">
                 <h2>Cerca Messaggi</h2>
                 <form method="GET" action="index.php">
@@ -1560,25 +1735,9 @@ try {
                     </div>
                 </form>
                 
-                <?php if (!empty($_GET['q'])): ?>
-                    <?php
-                    $results = $db->searchMessages($userId, $_GET['q']);
-                    ?>
-                    <?php if (empty($results)): ?>
-                        <p>Nessun risultato trovato.</p>
-                    <?php else: ?>
-                        <h3><?= count($results) ?> risultati trovati</h3>
-                        <?php foreach ($results as $message): ?>
-                            <div class="message-item" onclick="location.href='?page=message&id=<?= $message['id'] ?>'">
-                                <div class="message-subject"><?= htmlspecialchars($message['subject'] ?: 'Senza oggetto') ?></div>
-                                <div class="message-meta">
-                                    Da: <?= htmlspecialchars($message['sender_email']) ?> | 
-                                    Data: <?= date('d/m/Y H:i', strtotime($message['sent_date'])) ?>
-                                </div>
-                            </div>
-                        <?php endforeach; ?>
-                    <?php endif; ?>
-                <?php endif; ?>
+                <h3 id="searchResultsTitle">0 risultati trovati</h3>
+                <div id="searchResultsEmpty">Nessun risultato trovato.</div>
+                <div id="searchResultsList"></div>
             </div>
 
         <?php elseif ($page == 'compose'): ?>
@@ -1637,8 +1796,12 @@ try {
             $attachmentOrder = strtolower((string)($_GET['order'] ?? 'desc')) === 'asc' ? 'asc' : 'desc';
             $attachmentsPerPage = 50;
             $attachmentPage = max(1, (int)($_GET['apage'] ?? 1));
+            if ($attachmentQuery !== '') {
+                $attachmentsPerPage = 100000;
+                $attachmentPage = 1;
+            }
             $forwardAttachmentId = (int)($_GET['forward_attachment'] ?? 0);
-            $allAttachmentsExplorer = $db->listAttachmentsForUser($userId, $attachmentQuery, $attachmentSort, $attachmentOrder);
+            $allAttachmentsExplorer = $db->listAttachmentsCipherForUser($userId, $attachmentSort, $attachmentOrder);
             $attachmentsTotal = count($allAttachmentsExplorer);
             $attachmentsTotalPages = max(1, (int)ceil($attachmentsTotal / $attachmentsPerPage));
             if ($attachmentPage > $attachmentsTotalPages) {
@@ -1646,7 +1809,7 @@ try {
             }
             $attachmentsOffset = ($attachmentPage - 1) * $attachmentsPerPage;
             $attachmentsExplorer = array_slice($allAttachmentsExplorer, $attachmentsOffset, $attachmentsPerPage);
-            $forwardAttachment = $forwardAttachmentId > 0 ? $db->getAttachmentForUser($forwardAttachmentId, $userId) : null;
+            $forwardAttachment = $forwardAttachmentId > 0 ? $db->getAttachmentCipherForUser($forwardAttachmentId, $userId) : null;
             if (!$forwardAttachment) {
                 $forwardAttachmentId = 0;
             }
@@ -1796,30 +1959,33 @@ try {
                                 <?php foreach ($attachmentsExplorer as $attachmentItem): ?>
                                     <?php
                                     $mimeType = (string)($attachmentItem['mime_type'] ?? '');
-                                    $filename = (string)$attachmentItem['filename'];
-                                    $isPdf = str_contains(strtolower($mimeType), 'pdf') || str_ends_with(strtolower($filename), '.pdf');
-                                    $isZip = str_contains(strtolower($mimeType), 'zip') || str_ends_with(strtolower($filename), '.zip');
+                                    $isPdf = str_contains(strtolower($mimeType), 'pdf');
+                                    $isZip = str_contains(strtolower($mimeType), 'zip');
                                     $rowParams = $attachmentsBaseParams;
                                     $rowParams['forward_attachment'] = (int)$attachmentItem['id'];
                                     ?>
-                                    <tr>
-                                        <td><?= htmlspecialchars($filename) ?></td>
+                                    <tr class="attachment-row"
+                                        data-filename-enc="<?= htmlspecialchars((string)$attachmentItem['filename'], ENT_QUOTES) ?>"
+                                        data-sender-enc="<?= htmlspecialchars((string)$attachmentItem['sender'], ENT_QUOTES) ?>"
+                                        data-sender-email-enc="<?= htmlspecialchars((string)$attachmentItem['sender_email'], ENT_QUOTES) ?>"
+                                        data-subject-enc="<?= htmlspecialchars((string)$attachmentItem['subject'], ENT_QUOTES) ?>">
+                                        <td class="att-dec-filename"></td>
                                         <td><?= htmlspecialchars($mimeType !== '' ? $mimeType : 'n/d') ?></td>
                                         <td><?= formatSize((int)$attachmentItem['size']) ?></td>
-                                        <td><?= htmlspecialchars((string)$attachmentItem['sender']) ?> &lt;<?= htmlspecialchars((string)$attachmentItem['sender_email']) ?>&gt;</td>
-                                        <td><?= htmlspecialchars((string)$attachmentItem['subject']) ?></td>
+                                        <td><span class="att-dec-sender"></span> &lt;<span class="att-dec-sender-email"></span>&gt;</td>
+                                        <td class="att-dec-subject"></td>
                                         <td><?= htmlspecialchars((string)$attachmentItem['mailbox_name']) ?> / <?= htmlspecialchars((string)$attachmentItem['folder_name']) ?></td>
                                         <td><?= date('d/m/Y H:i', strtotime((string)$attachmentItem['sent_date'])) ?></td>
                                         <td class="attachments-actions">
                                             <?php if ($isPdf): ?>
-                                                <a class="btn btn-success" target="_blank" href="download.php?id=<?= (int)$attachmentItem['id'] ?>&inline=1">Apri PDF</a>
+                                                <a class="btn btn-success attachment-client-download" href="#" data-attachment-id="<?= (int)$attachmentItem['id'] ?>" data-inline="1">Apri PDF</a>
                                             <?php elseif ($isZip): ?>
-                                                <a class="btn btn-success" target="_blank" href="attachment-preview.php?attachment_id=<?= (int)$attachmentItem['id'] ?>">Apri ZIP</a>
+                                                <a class="btn btn-success attachment-client-download" href="#" data-attachment-id="<?= (int)$attachmentItem['id'] ?>" data-inline="1">Apri ZIP</a>
                                             <?php else: ?>
-                                                <a class="btn btn-success" target="_blank" href="attachment-preview.php?attachment_id=<?= (int)$attachmentItem['id'] ?>">Anteprima</a>
+                                                <a class="btn btn-success attachment-client-download" href="#" data-attachment-id="<?= (int)$attachmentItem['id'] ?>" data-inline="1">Anteprima</a>
                                             <?php endif; ?>
                                             <a class="btn" href="?<?= http_build_query($rowParams) ?>#forward-pane">Inoltra</a>
-                                            <a class="btn" href="download.php?id=<?= (int)$attachmentItem['id'] ?>">Scarica</a>
+                                            <a class="btn attachment-client-download" href="#" data-attachment-id="<?= (int)$attachmentItem['id'] ?>" data-inline="0">Scarica</a>
                                             <form method="POST" action="delete-attachment.php" style="display:inline-block; margin:0;">
                                                 <input type="hidden" name="attachment_id" value="<?= (int)$attachmentItem['id'] ?>">
                                                 <input type="hidden" name="redirect" value="index.php?<?= htmlspecialchars(http_build_query($attachmentsBaseParams)) ?>">
@@ -1845,7 +2011,7 @@ try {
                         <input type="hidden" name="attachment_ids[]" value="<?= (int)$forwardAttachmentId ?>">
                         <div class="form-group">
                             <label>File selezionato</label>
-                            <input type="text" value="<?= htmlspecialchars((string)$forwardAttachment['filename']) ?>" readonly>
+                            <input type="text" id="forwardAttachmentName" data-enc-value="<?= htmlspecialchars((string)$forwardAttachment['filename'], ENT_QUOTES) ?>" value="" readonly>
                         </div>
                         <div class="form-group">
                             <label>Metodo invio</label>
@@ -1872,11 +2038,11 @@ try {
                         </div>
                         <div class="form-group">
                             <label>Oggetto</label>
-                            <input type="text" name="subject" required value="<?= htmlspecialchars('Fwd: ' . (string)$forwardAttachment['filename']) ?>">
+                            <input type="text" name="subject" required value="Fwd: allegato">
                         </div>
                         <div class="form-group">
                             <label>Messaggio</label>
-                            <textarea name="body" rows="8" required><?= htmlspecialchars("Inoltro allegato: " . (string)$forwardAttachment['filename'] . "\nMittente originale: " . (string)$forwardAttachment['sender_email'] . "\nOggetto originale: " . (string)$forwardAttachment['subject']) ?></textarea>
+                            <textarea name="body" rows="8" required>Inoltro allegato.</textarea>
                         </div>
                         <button type="submit" class="btn btn-success">Invia inoltro</button>
                     </form>
@@ -1978,7 +2144,8 @@ try {
             </div>
 
             <script>
-                (function () {
+                // Aspetta la fine della pagina: le funzioni delle chiavi sono definite piu' in basso.
+                document.addEventListener('DOMContentLoaded', function () {
                     const overviewEl = document.getElementById('statsOverviewText');
                     const progressEl = document.getElementById('statsProgressText');
                     const sendersBody = document.getElementById('statsSendersBody');
@@ -1987,6 +2154,57 @@ try {
                     const blacklistBody = document.getElementById('statsBlacklistBody');
                     if (!overviewEl || !progressEl || !sendersBody || !hourlyBody || !attachmentsBody || !blacklistBody) {
                         return;
+                    }
+                    const serverClientSecretKeyB64 = <?= json_encode($clientCryptoKeyB64, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) ?>;
+                    const clientSecretKeyB64 = getBlindPrivateKeyB64() || serverClientSecretKeyB64;
+                    let keyBytes = null;
+
+                    function base64ToBytes(base64) {
+                        const binary = atob(base64);
+                        const output = new Uint8Array(binary.length);
+                        for (let i = 0; i < binary.length; i += 1) {
+                            output[i] = binary.charCodeAt(i);
+                        }
+                        return output;
+                    }
+
+                    function decryptSecretboxTextB64(encryptedBase64) {
+                        const raw = String(encryptedBase64 || '');
+                        if (!window.nacl || !keyBytes || raw === '') {
+                            return '';
+                        }
+                        if (raw.startsWith('box1:')) {
+                            const envelope = base64ToBytes(raw.slice(5));
+                            if (envelope.length <= 56) {
+                                return '';
+                            }
+                            const ephemeralPublicKey = envelope.slice(0, 32);
+                            const nonce = envelope.slice(32, 56);
+                            const cipher = envelope.slice(56);
+                            const plain = window.nacl.box.open(cipher, nonce, ephemeralPublicKey, keyBytes);
+                            if (!plain) {
+                                return '';
+                            }
+                            return new TextDecoder().decode(plain);
+                        }
+                        const payload = base64ToBytes(raw);
+                        if (payload.length <= 24) {
+                            return '';
+                        }
+                        const nonce = payload.slice(0, 24);
+                        const cipher = payload.slice(24);
+                        const plain = window.nacl.secretbox.open(cipher, nonce, keyBytes);
+                        if (!plain) {
+                            return '';
+                        }
+                        return new TextDecoder().decode(plain);
+                    }
+
+                    async function ensureNaclReady() {
+                        if (window.nacl && typeof window.nacl.secretbox?.open === 'function') {
+                            return;
+                        }
+                        throw new Error('Libreria crittografica locale non disponibile');
                     }
 
                     const senderMap = new Map();
@@ -2145,19 +2363,20 @@ try {
                             const data = await fetchJson(`index.php?page=stats&stats_ajax=messages&offset=${offset}&limit=${limit}`);
                             const items = Array.isArray(data.items) ? data.items : [];
                             for (const item of items) {
-                                const senderEmail = normalizeEmail(item.sender_email || '');
+                                const senderEmail = normalizeEmail(decryptSecretboxTextB64(item.sender_email || ''));
                                 if (senderEmail !== '') {
                                     if (!senderMap.has(senderEmail)) {
                                         senderMap.set(senderEmail, {
                                             sender_email: senderEmail,
-                                            sender: String(item.sender || ''),
+                                            sender: String(decryptSecretboxTextB64(item.sender || '')),
                                             messages: 0
                                         });
                                     }
                                     const current = senderMap.get(senderEmail);
                                     current.messages += 1;
-                                    if (!current.sender && item.sender) {
-                                        current.sender = String(item.sender);
+                                    const senderLabel = decryptSecretboxTextB64(item.sender || '');
+                                    if (!current.sender && senderLabel) {
+                                        current.sender = String(senderLabel);
                                     }
                                 }
                                 const dateRef = String(item.received_date || item.sent_date || '');
@@ -2184,14 +2403,14 @@ try {
                             const data = await fetchJson(`index.php?page=stats&stats_ajax=attachments&offset=${offset}&limit=${limit}`);
                             const items = Array.isArray(data.items) ? data.items : [];
                             for (const item of items) {
-                                const senderEmail = normalizeEmail(item.sender_email || '');
+                                const senderEmail = normalizeEmail(decryptSecretboxTextB64(item.sender_email || ''));
                                 if (senderEmail === '') {
                                     continue;
                                 }
                                 if (!attachmentSenderMap.has(senderEmail)) {
                                     attachmentSenderMap.set(senderEmail, {
                                         sender_email: senderEmail,
-                                        sender: String(item.sender || ''),
+                                        sender: String(decryptSecretboxTextB64(item.sender || '')),
                                         attachments: 0,
                                         size: 0
                                     });
@@ -2199,8 +2418,9 @@ try {
                                 const current = attachmentSenderMap.get(senderEmail);
                                 current.attachments += 1;
                                 current.size += Number(item.size || 0);
-                                if (!current.sender && item.sender) {
-                                    current.sender = String(item.sender);
+                                const senderLabel = decryptSecretboxTextB64(item.sender || '');
+                                if (!current.sender && senderLabel) {
+                                    current.sender = String(senderLabel);
                                 }
                             }
                             offset += items.length;
@@ -2214,6 +2434,11 @@ try {
 
                     async function bootStats() {
                         try {
+                            if (!clientSecretKeyB64) {
+                                throw new Error('Chiave client non disponibile');
+                            }
+                            await ensureNaclReady();
+                            keyBytes = base64ToBytes(clientSecretKeyB64);
                             setProgressText('Inizializzazione statistiche...');
                             const meta = await fetchJson('index.php?page=stats&stats_ajax=meta');
                             totals.messages_total = Number(meta.messages_total || 0);
@@ -2249,7 +2474,7 @@ try {
                     }
 
                     bootStats();
-                })();
+                });
             </script>
             
         <?php elseif ($page == 'copy-mailbox'): ?>
@@ -2509,7 +2734,11 @@ try {
                                     </td>
                                     <td>
                                         <a href="?page=add-mailbox&edit=<?= (int)$mailbox['id'] ?>" class="btn">Modifica</a>
-                                        <a href="?page=copy-mailbox&id=<?= (int)$mailbox['id'] ?>" class="btn btn-success">Copia</a>
+                                        <?php if (!Config::BLIND_STORAGE_ENABLED): ?>
+                                            <a href="?page=copy-mailbox&id=<?= (int)$mailbox['id'] ?>" class="btn btn-success">Copia</a>
+                                        <?php else: ?>
+                                            <button type="button" class="btn btn-success" disabled title="Disabilitato in blind storage">Copia</button>
+                                        <?php endif; ?>
                                         <form method="POST" action="add-mailbox.php" style="display:inline-block; margin:0;">
                                             <input type="hidden" name="action" value="delete">
                                             <input type="hidden" name="mailbox_id" value="<?= (int)$mailbox['id'] ?>">
@@ -2646,6 +2875,97 @@ try {
             </div>
             
             <div class="card">
+                <h2>🔄 Token API</h2>
+                <p>
+                    <?php if (Config::BLIND_STORAGE_ENABLED): ?>
+                        Genera token dedicati per script esterni che inviano ciphertext a blind-upload.php.
+                    <?php else: ?>
+                        Genera token dedicati per eseguire il sync da CLI senza password.
+                    <?php endif; ?>
+                </p>
+                
+                <?php
+                if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['create_cron_token'])) {
+                    $description = $_POST['cron_description'] ?? '';
+                    $expiresIn = (int)($_POST['cron_expires_in'] ?? 24);
+                    $cronToken = $db->createCronSyncToken($userId, $description, $expiresIn);
+                    echo '<div class="alert alert-success">';
+                    echo '<strong>✅ Token API creato con successo!</strong><br>';
+                    echo '<code>' . htmlspecialchars($cronToken) . '</code><br>';
+                    if (Config::BLIND_STORAGE_ENABLED) {
+                        echo '<small>Usalo con header Authorization: Bearer &lt;token&gt; su blind-upload.php</small>';
+                    } else {
+                        echo '<small>Usalo con: MAILARCHIVE_CRON_TOKEN=' . htmlspecialchars($cronToken) . ' php cron-sync.php --json=1</small>';
+                    }
+                    echo '</div>';
+                }
+
+                if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['revoke_cron_token_id'])) {
+                    $tokenId = (int)($_POST['revoke_cron_token_id'] ?? 0);
+                    if ($tokenId > 0) {
+                        $db->revokeCronSyncToken($userId, $tokenId);
+                        echo '<div class="alert alert-success">Token API revocato con successo!</div>';
+                    }
+                }
+
+                $cronTokens = $db->listCronSyncTokens($userId);
+                ?>
+
+                <form method="POST" class="form-inline">
+                    <input type="text" name="cron_description" placeholder="Descrizione (es. Sync server)" class="form-control" style="margin-right: 10px;">
+                    <select name="cron_expires_in" class="form-control" style="margin-right: 10px;">
+                        <option value="1">1 ora</option>
+                        <option value="24" selected>24 ore</option>
+                        <option value="168">7 giorni</option>
+                        <option value="720">30 giorni</option>
+                    </select>
+                    <button type="submit" name="create_cron_token" class="btn btn-success">Genera Token API</button>
+                </form>
+
+                <?php if (!empty($cronTokens)): ?>
+                    <table style="margin-top: 20px;">
+                        <thead>
+                            <tr>
+                                <th>Descrizione</th>
+                                <th>Creato</th>
+                                <th>Scadenza</th>
+                                <th>Stato</th>
+                                <th>Azioni</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            <?php foreach ($cronTokens as $ct): ?>
+                                <tr>
+                                    <td><?= htmlspecialchars($ct['description'] ?: '(Senza descrizione)') ?></td>
+                                    <td><?= date('d/m/Y H:i', strtotime($ct['created_at'])) ?></td>
+                                    <td><?= date('d/m/Y H:i', strtotime($ct['expires_at'])) ?></td>
+                                    <td>
+                                        <?php if ($ct['is_revoked']): ?>
+                                            <span class="badge badge-danger">Revocato</span>
+                                        <?php elseif (strtotime($ct['expires_at']) < time()): ?>
+                                            <span class="badge badge-warning">Scaduto</span>
+                                        <?php else: ?>
+                                            <span class="badge badge-success">Attivo</span>
+                                        <?php endif; ?>
+                                    </td>
+                                    <td>
+                                        <?php if (!$ct['is_revoked']): ?>
+                                            <form method="POST" action="?page=settings" style="display:inline-block; margin:0;">
+                                                <input type="hidden" name="revoke_cron_token_id" value="<?= (int)$ct['id'] ?>">
+                                                <button type="submit" class="btn btn-danger" onclick="return confirm('Revocare questo token API?')">Revoca</button>
+                                            </form>
+                                        <?php endif; ?>
+                                    </td>
+                                </tr>
+                            <?php endforeach; ?>
+                        </tbody>
+                    </table>
+                <?php else: ?>
+                    <p style="margin-top: 20px;">Nessun token API configurato.</p>
+                <?php endif; ?>
+            </div>
+            
+            <div class="card">
                 <h2>📱 Integrazione Telegram</h2>
                 <p>Genera un token per collegare il tuo account al bot Telegram.</p>
                 
@@ -2733,12 +3053,272 @@ try {
             </div>
         <?php endif; ?>
     </div>
+    <script src="assets/vendor/nacl-fast.min.js"></script>
+    <script>
+        const blindStorageEnabledGlobal = <?= Config::BLIND_STORAGE_ENABLED ? 'true' : 'false' ?>;
+        const blindPrivateKeyStorageKey = 'paprica_blind_key_b64';
+        const blindPublicKeyStorageKey = 'paprica_blind_public_key_b64';
+        const blindKeyIdleTimeoutMs = 10 * 60 * 1000;
+        let blindKeyIdleTimer = null;
+
+        function readBlindKeyFromStorage(storageKey) {
+            let value = '';
+            try {
+                value = (sessionStorage.getItem(storageKey) || '').trim();
+            } catch (error) {
+                value = '';
+            }
+            if (value !== '') {
+                return value;
+            }
+            try {
+                const legacy = (localStorage.getItem(storageKey) || '').trim();
+                if (legacy !== '') {
+                    sessionStorage.setItem(storageKey, legacy);
+                    localStorage.removeItem(storageKey);
+                    return legacy;
+                }
+            } catch (error) {
+                return '';
+            }
+            return '';
+        }
+
+        function clearBlindKeysFromStorage() {
+            [blindPrivateKeyStorageKey, blindPublicKeyStorageKey].forEach((storageKey) => {
+                try {
+                    sessionStorage.removeItem(storageKey);
+                } catch (error) {
+                }
+                try {
+                    localStorage.removeItem(storageKey);
+                } catch (error) {
+                }
+            });
+        }
+
+        function getBlindPrivateKeyB64() {
+            if (!blindStorageEnabledGlobal) {
+                return '';
+            }
+            return readBlindKeyFromStorage(blindPrivateKeyStorageKey);
+        }
+
+        function bindLogoutKeyWipe() {
+            const logoutLink = document.getElementById('logoutLink');
+            if (!logoutLink) {
+                return;
+            }
+            logoutLink.addEventListener('click', () => {
+                clearBlindKeysFromStorage();
+            });
+        }
+
+        function resetBlindKeyIdleTimer() {
+            if (!blindStorageEnabledGlobal || getBlindPrivateKeyB64() === '') {
+                return;
+            }
+            if (blindKeyIdleTimer !== null) {
+                clearTimeout(blindKeyIdleTimer);
+            }
+            blindKeyIdleTimer = window.setTimeout(() => {
+                clearBlindKeysFromStorage();
+                window.location.href = 'logout.php';
+            }, blindKeyIdleTimeoutMs);
+        }
+
+        function bindBlindKeyIdleProtection() {
+            if (!blindStorageEnabledGlobal || getBlindPrivateKeyB64() === '') {
+                return;
+            }
+            ['click', 'keydown', 'mousemove', 'scroll', 'touchstart'].forEach((eventName) => {
+                window.addEventListener(eventName, resetBlindKeyIdleTimer, { passive: true });
+            });
+            document.addEventListener('visibilitychange', () => {
+                if (!document.hidden) {
+                    resetBlindKeyIdleTimer();
+                }
+            });
+            resetBlindKeyIdleTimer();
+        }
+
+        bindLogoutKeyWipe();
+        bindBlindKeyIdleProtection();
+    </script>
     <?php if ($page == 'mailbox'): ?>
     <script>
         const mailSyncEnabled = <?= Config::MAIL_SYNC_ENABLED ? 'true' : 'false' ?>;
+        const blindStorageEnabled = <?= Config::BLIND_STORAGE_ENABLED ? 'true' : 'false' ?>;
+        const serverClientSecretKeyB64 = <?= json_encode($clientCryptoKeyB64, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) ?>;
+        const clientSecretKeyB64 = getBlindPrivateKeyB64() || serverClientSecretKeyB64;
         let syncPointer = 0;
         let syncInProgress = false;
         let draggedFolderLink = null;
+
+        function base64ToBytes(base64) {
+            const binary = atob(base64);
+            const output = new Uint8Array(binary.length);
+            for (let i = 0; i < binary.length; i += 1) {
+                output[i] = binary.charCodeAt(i);
+            }
+            return output;
+        }
+
+        function decryptSecretboxBytesB64(encryptedBase64, keyBytes) {
+            const raw = String(encryptedBase64 || '');
+            if (raw === '') {
+                return new Uint8Array();
+            }
+            if (raw.startsWith('box1:')) {
+                const envelope = base64ToBytes(raw.slice(5));
+                if (envelope.length <= 56) {
+                    throw new Error('Envelope non valido');
+                }
+                const ephemeralPublicKey = envelope.slice(0, 32);
+                const nonce = envelope.slice(32, 56);
+                const cipher = envelope.slice(56);
+                const plain = window.nacl.box.open(cipher, nonce, ephemeralPublicKey, keyBytes);
+                if (!plain) {
+                    throw new Error('Decriptazione box fallita');
+                }
+                return plain;
+            }
+            const payload = base64ToBytes(raw);
+            const maybeText = new TextDecoder().decode(payload);
+            if (maybeText.startsWith('box1:')) {
+                return decryptSecretboxBytesB64(maybeText, keyBytes);
+            }
+            if (payload.length <= 24) {
+                return new Uint8Array();
+            }
+            const nonce = payload.slice(0, 24);
+            const cipher = payload.slice(24);
+            const plain = window.nacl.secretbox.open(cipher, nonce, keyBytes);
+            if (!plain) {
+                throw new Error('Decriptazione fallita');
+            }
+            return plain;
+        }
+
+        function decryptSecretboxTextB64(encryptedBase64, keyBytes) {
+            return new TextDecoder().decode(decryptSecretboxBytesB64(encryptedBase64, keyBytes));
+        }
+
+        async function ensureNaclReady() {
+            if (window.nacl && typeof window.nacl.secretbox?.open === 'function') {
+                return;
+            }
+            throw new Error('Libreria crittografica locale non disponibile');
+        }
+
+        async function applyMailboxDecryption() {
+            if (!clientSecretKeyB64) {
+                return;
+            }
+            await ensureNaclReady();
+            const keyBytes = base64ToBytes(clientSecretKeyB64);
+            document.querySelectorAll('.mail-dec-field[data-enc-value]').forEach((node) => {
+                const encrypted = node.getAttribute('data-enc-value') || '';
+                try {
+                    const decrypted = decryptSecretboxTextB64(encrypted, keyBytes);
+                    node.textContent = decrypted || (node.classList.contains('mail-item-subject') ? 'Senza oggetto' : '');
+                } catch (error) {
+                    node.textContent = '';
+                }
+            });
+            document.querySelectorAll('.mail-dec-body').forEach((node) => {
+                const encryptedBody = node.getAttribute('data-enc-plain') || '';
+                try {
+                    node.textContent = decryptSecretboxTextB64(encryptedBody, keyBytes);
+                } catch (error) {
+                    node.textContent = '';
+                }
+            });
+            const meta = document.getElementById('messageMetaData');
+            if (meta) {
+                const map = [
+                    ['senderEmailEnc', 'senderEmail'],
+                    ['recipientEnc', 'recipient'],
+                    ['ccEnc', 'cc'],
+                    ['subjectEnc', 'subject']
+                ];
+                map.forEach(([encName, plainName]) => {
+                    try {
+                        const encrypted = meta.dataset[encName] || '';
+                        meta.dataset[plainName] = decryptSecretboxTextB64(encrypted, keyBytes);
+                    } catch (error) {
+                        meta.dataset[plainName] = '';
+                    }
+                });
+                const ccRow = document.querySelector('.mail-view-cc-row');
+                if (ccRow) {
+                    ccRow.style.display = (meta.dataset.cc || '').trim() === '' ? 'none' : '';
+                }
+            }
+            document.querySelectorAll('.attachment-client-download').forEach((link) => {
+                link.onclick = async (event) => {
+                    event.preventDefault();
+                    const attachmentId = Number(link.getAttribute('data-attachment-id') || 0);
+                    if (attachmentId <= 0) {
+                        return;
+                    }
+                    const inline = link.getAttribute('data-inline') === '1' ? '1' : '0';
+                    const response = await fetch('download.php?id=' + attachmentId + '&cipher=1&inline=' + inline, {
+                        headers: { 'Accept': 'application/json' }
+                    });
+                    const payload = await response.json();
+                    if (!payload?.ok) {
+                        alert(payload?.error ? String(payload.error) : 'Download non disponibile');
+                        return;
+                    }
+                    const fileName = decryptSecretboxTextB64(String(payload.filename_encrypted || ''), keyBytes) || 'allegato.bin';
+                    const fileBytes = decryptSecretboxBytesB64(String(payload.content_encrypted || ''), keyBytes);
+                    const blob = new Blob([fileBytes], { type: String(payload.mime_type || 'application/octet-stream') });
+                    const url = URL.createObjectURL(blob);
+                    if (inline === '1') {
+                        window.open(url, '_blank', 'noopener');
+                        setTimeout(() => URL.revokeObjectURL(url), 5000);
+                        return;
+                    }
+                    const tmp = document.createElement('a');
+                    tmp.href = url;
+                    tmp.download = fileName;
+                    document.body.appendChild(tmp);
+                    tmp.click();
+                    tmp.remove();
+                    setTimeout(() => URL.revokeObjectURL(url), 5000);
+                };
+            });
+            applyMailboxSearchFilter();
+        }
+
+        function applyMailboxSearchFilter() {
+            const params = new URLSearchParams(window.location.search);
+            const query = (params.get('q') || '').trim().toLowerCase();
+            const allRows = Array.from(document.querySelectorAll('.mail-list-item'));
+            if (allRows.length === 0) {
+                return;
+            }
+            let visible = 0;
+            allRows.forEach((row) => {
+                if (query === '') {
+                    row.style.display = '';
+                    visible += 1;
+                    return;
+                }
+                const subject = (row.querySelector('.mail-item-subject')?.textContent || '').trim().toLowerCase();
+                const sender = (row.querySelector('.mail-item-from')?.textContent || '').trim().toLowerCase();
+                const ok = subject.includes(query) || sender.includes(query);
+                row.style.display = ok ? '' : 'none';
+                if (ok) {
+                    visible += 1;
+                }
+            });
+            const counter = document.querySelector('.message-header-count');
+            if (counter) {
+                counter.textContent = `${visible} email`;
+            }
+        }
 
         function getActiveMailboxIdFromUrl() {
             const params = new URLSearchParams(window.location.search);
@@ -2779,6 +3359,7 @@ try {
                     window.history.pushState({ mailboxAjax: true }, '', url);
                 }
                 bindMailboxAjaxEvents();
+                await applyMailboxDecryption();
             } finally {
                 setReadingLoading(false);
             }
@@ -3104,12 +3685,13 @@ try {
         });
 
         bindMailboxAjaxEvents();
+        applyMailboxDecryption();
 
         // Avvia sync manuale se richiesto dall'URL
         const urlParams = new URLSearchParams(window.location.search);
         const syncStarted = urlParams.get('sync_started');
         const mailboxIdFromUrl = urlParams.get('id');
-        if (mailSyncEnabled && syncStarted === '1' && mailboxIdFromUrl) {
+        if (!blindStorageEnabled && mailSyncEnabled && syncStarted === '1' && mailboxIdFromUrl) {
             // Rimuovi il parametro dall'URL senza ricaricare
             urlParams.delete('sync_started');
             const newUrl = window.location.pathname + '?' + urlParams.toString();
@@ -3118,13 +3700,21 @@ try {
             triggerManualSync(parseInt(mailboxIdFromUrl, 10));
         }
 
-        if (mailSyncEnabled) {
+        if (!blindStorageEnabled && mailSyncEnabled) {
             setTimeout(autoSyncTick, 1500);
             setInterval(autoSyncTick, 60000);
         }
 
         // Funzione per sync manuale non bloccante
         async function triggerManualSync(mailboxId) {
+            if (blindStorageEnabled) {
+                const syncStatus = document.getElementById('syncStatus');
+                if (syncStatus) {
+                    syncStatus.textContent = 'Blind storage attivo: sync server-side non disponibile';
+                    syncStatus.classList.remove('sync-active');
+                }
+                return;
+            }
             if (!mailSyncEnabled) return;
             if (syncInProgress || !mailboxId) return;
 
@@ -3174,6 +3764,360 @@ try {
                 syncInProgress = false;
             }
         }
+    </script>
+    <?php elseif ($page == 'search'): ?>
+    <script>
+        const serverClientSecretKeyB64 = <?= json_encode($clientCryptoKeyB64, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) ?>;
+        const clientSecretKeyB64 = getBlindPrivateKeyB64() || serverClientSecretKeyB64;
+        const searchMessagesCipher = <?= json_encode($searchMessagesCipher ?? [], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) ?>;
+
+        function base64ToBytes(base64) {
+            const binary = atob(base64);
+            const output = new Uint8Array(binary.length);
+            for (let i = 0; i < binary.length; i += 1) {
+                output[i] = binary.charCodeAt(i);
+            }
+            return output;
+        }
+
+        function decryptSecretboxTextB64(encryptedBase64, keyBytes) {
+            const raw = String(encryptedBase64 || '');
+            if (raw === '') {
+                return '';
+            }
+            if (raw.startsWith('box1:')) {
+                const envelope = base64ToBytes(raw.slice(5));
+                if (envelope.length <= 56) {
+                    return '';
+                }
+                const ephemeralPublicKey = envelope.slice(0, 32);
+                const nonce = envelope.slice(32, 56);
+                const cipher = envelope.slice(56);
+                const plain = window.nacl.box.open(cipher, nonce, ephemeralPublicKey, keyBytes);
+                if (!plain) {
+                    return '';
+                }
+                return new TextDecoder().decode(plain);
+            }
+            const payload = base64ToBytes(raw);
+            if (payload.length <= 24) {
+                return '';
+            }
+            const nonce = payload.slice(0, 24);
+            const cipher = payload.slice(24);
+            const plain = window.nacl.secretbox.open(cipher, nonce, keyBytes);
+            if (!plain) {
+                return '';
+            }
+            return new TextDecoder().decode(plain);
+        }
+
+        async function ensureNaclReady() {
+            if (window.nacl && typeof window.nacl.secretbox?.open === 'function') {
+                return;
+            }
+            throw new Error('Libreria crittografica locale non disponibile');
+        }
+
+        function formatDate(value) {
+            const d = new Date(String(value || '').replace(' ', 'T'));
+            if (Number.isNaN(d.getTime())) {
+                return '';
+            }
+            return d.toLocaleString('it-IT', { year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' });
+        }
+
+        async function runSearchClientSide() {
+            const input = document.querySelector('input[name="q"]');
+            const list = document.getElementById('searchResultsList');
+            const empty = document.getElementById('searchResultsEmpty');
+            const title = document.getElementById('searchResultsTitle');
+            if (!input || !list || !empty || !title || !clientSecretKeyB64) {
+                return;
+            }
+            await ensureNaclReady();
+            const keyBytes = base64ToBytes(clientSecretKeyB64);
+            const query = String(input.value || '').trim().toLowerCase();
+            const hits = [];
+            if (query !== '') {
+                for (const item of searchMessagesCipher) {
+                    const subject = decryptSecretboxTextB64(item.subject || '', keyBytes);
+                    const senderEmail = decryptSecretboxTextB64(item.sender_email || '', keyBytes);
+                    if (!subject.toLowerCase().includes(query) && !senderEmail.toLowerCase().includes(query)) {
+                        continue;
+                    }
+                    hits.push({
+                        id: Number(item.id || 0),
+                        subject: subject || 'Senza oggetto',
+                        sender_email: senderEmail,
+                        sent_date: formatDate(item.sent_date || '')
+                    });
+                }
+            }
+            title.textContent = `${hits.length} risultati trovati`;
+            empty.style.display = hits.length === 0 ? '' : 'none';
+            list.innerHTML = hits.map((row) => (
+                `<div class="message-item" onclick="location.href='?page=message&id=${row.id}'"><div class="message-subject">${String(row.subject).replaceAll('<','&lt;').replaceAll('>','&gt;')}</div><div class="message-meta">Da: ${String(row.sender_email).replaceAll('<','&lt;').replaceAll('>','&gt;')} | Data: ${String(row.sent_date).replaceAll('<','&lt;').replaceAll('>','&gt;')}</div></div>`
+            )).join('');
+        }
+
+        runSearchClientSide();
+    </script>
+    <?php elseif ($page == 'attachments'): ?>
+    <script>
+        const serverClientSecretKeyB64 = <?= json_encode($clientCryptoKeyB64, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) ?>;
+        const clientSecretKeyB64 = getBlindPrivateKeyB64() || serverClientSecretKeyB64;
+
+        function base64ToBytes(base64) {
+            const binary = atob(base64);
+            const output = new Uint8Array(binary.length);
+            for (let i = 0; i < binary.length; i += 1) {
+                output[i] = binary.charCodeAt(i);
+            }
+            return output;
+        }
+
+        function decryptSecretboxBytesB64(encryptedBase64, keyBytes) {
+            const raw = String(encryptedBase64 || '');
+            if (raw === '') {
+                return new Uint8Array();
+            }
+            if (raw.startsWith('box1:')) {
+                const envelope = base64ToBytes(raw.slice(5));
+                if (envelope.length <= 56) {
+                    return new Uint8Array();
+                }
+                const ephemeralPublicKey = envelope.slice(0, 32);
+                const nonce = envelope.slice(32, 56);
+                const cipher = envelope.slice(56);
+                const plain = window.nacl.box.open(cipher, nonce, ephemeralPublicKey, keyBytes);
+                return plain || new Uint8Array();
+            }
+            const payload = base64ToBytes(raw);
+            const maybeText = new TextDecoder().decode(payload);
+            if (maybeText.startsWith('box1:')) {
+                return decryptSecretboxBytesB64(maybeText, keyBytes);
+            }
+            if (payload.length <= 24) {
+                return new Uint8Array();
+            }
+            const nonce = payload.slice(0, 24);
+            const cipher = payload.slice(24);
+            const plain = window.nacl.secretbox.open(cipher, nonce, keyBytes);
+            if (!plain) {
+                return new Uint8Array();
+            }
+            return plain;
+        }
+
+        function decryptSecretboxTextB64(encryptedBase64, keyBytes) {
+            return new TextDecoder().decode(decryptSecretboxBytesB64(encryptedBase64, keyBytes));
+        }
+
+        async function ensureNaclReady() {
+            if (window.nacl && typeof window.nacl.secretbox?.open === 'function') {
+                return;
+            }
+            throw new Error('Libreria crittografica locale non disponibile');
+        }
+
+        async function setupAttachmentsPage() {
+            if (!clientSecretKeyB64) {
+                return;
+            }
+            await ensureNaclReady();
+            const keyBytes = base64ToBytes(clientSecretKeyB64);
+            const query = (new URLSearchParams(window.location.search).get('q') || '').trim().toLowerCase();
+
+            let visibleRows = 0;
+            document.querySelectorAll('tr.attachment-row').forEach((row) => {
+                const filename = decryptSecretboxTextB64(row.dataset.filenameEnc || '', keyBytes);
+                const sender = decryptSecretboxTextB64(row.dataset.senderEnc || '', keyBytes);
+                const senderEmail = decryptSecretboxTextB64(row.dataset.senderEmailEnc || '', keyBytes);
+                const subject = decryptSecretboxTextB64(row.dataset.subjectEnc || '', keyBytes);
+                const nameNode = row.querySelector('.att-dec-filename');
+                const senderNode = row.querySelector('.att-dec-sender');
+                const senderEmailNode = row.querySelector('.att-dec-sender-email');
+                const subjectNode = row.querySelector('.att-dec-subject');
+                if (nameNode) nameNode.textContent = filename;
+                if (senderNode) senderNode.textContent = sender;
+                if (senderEmailNode) senderEmailNode.textContent = senderEmail;
+                if (subjectNode) subjectNode.textContent = subject;
+
+                const haystack = `${filename} ${sender} ${senderEmail} ${subject}`.toLowerCase();
+                const visible = query === '' || haystack.includes(query);
+                row.style.display = visible ? '' : 'none';
+                if (visible) {
+                    visibleRows += 1;
+                }
+            });
+
+            const info = document.querySelector('.card p[style*="font-size:13px"]');
+            if (info) {
+                info.textContent = `Allegati visibili: ${visibleRows}`;
+            }
+
+            const forwardName = document.getElementById('forwardAttachmentName');
+            if (forwardName) {
+                forwardName.value = decryptSecretboxTextB64(forwardName.dataset.encValue || '', keyBytes);
+            }
+
+            document.querySelectorAll('.attachment-client-download').forEach((link) => {
+                link.onclick = async (event) => {
+                    event.preventDefault();
+                    const attachmentId = Number(link.getAttribute('data-attachment-id') || 0);
+                    if (attachmentId <= 0) {
+                        return;
+                    }
+                    const inline = link.getAttribute('data-inline') === '1' ? '1' : '0';
+                    const response = await fetch('download.php?id=' + attachmentId + '&cipher=1&inline=' + inline, {
+                        headers: { 'Accept': 'application/json' }
+                    });
+                    const payload = await response.json();
+                    if (!payload?.ok) {
+                        alert(payload?.error ? String(payload.error) : 'Download non disponibile');
+                        return;
+                    }
+                    const fileName = decryptSecretboxTextB64(String(payload.filename_encrypted || ''), keyBytes) || 'allegato.bin';
+                    const fileBytes = decryptSecretboxBytesB64(String(payload.content_encrypted || ''), keyBytes);
+                    const blob = new Blob([fileBytes], { type: String(payload.mime_type || 'application/octet-stream') });
+                    const url = URL.createObjectURL(blob);
+                    if (inline === '1') {
+                        window.open(url, '_blank', 'noopener');
+                        setTimeout(() => URL.revokeObjectURL(url), 5000);
+                        return;
+                    }
+                    const tmp = document.createElement('a');
+                    tmp.href = url;
+                    tmp.download = fileName;
+                    document.body.appendChild(tmp);
+                    tmp.click();
+                    tmp.remove();
+                    setTimeout(() => URL.revokeObjectURL(url), 5000);
+                };
+            });
+        }
+
+        setupAttachmentsPage();
+    </script>
+    <?php elseif ($page == 'message'): ?>
+    <script>
+        const serverClientSecretKeyB64 = <?= json_encode($clientCryptoKeyB64, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) ?>;
+        const clientSecretKeyB64 = getBlindPrivateKeyB64() || serverClientSecretKeyB64;
+
+        function base64ToBytes(base64) {
+            const binary = atob(base64);
+            const output = new Uint8Array(binary.length);
+            for (let i = 0; i < binary.length; i += 1) {
+                output[i] = binary.charCodeAt(i);
+            }
+            return output;
+        }
+
+        function decryptSecretboxBytesB64(encryptedBase64, keyBytes) {
+            const raw = String(encryptedBase64 || '');
+            if (raw === '') {
+                return new Uint8Array();
+            }
+            if (raw.startsWith('box1:')) {
+                const envelope = base64ToBytes(raw.slice(5));
+                if (envelope.length <= 56) {
+                    throw new Error('Envelope non valido');
+                }
+                const ephemeralPublicKey = envelope.slice(0, 32);
+                const nonce = envelope.slice(32, 56);
+                const cipher = envelope.slice(56);
+                const plain = window.nacl.box.open(cipher, nonce, ephemeralPublicKey, keyBytes);
+                if (!plain) {
+                    throw new Error('Decriptazione box fallita');
+                }
+                return plain;
+            }
+            const payload = base64ToBytes(raw);
+            const maybeText = new TextDecoder().decode(payload);
+            if (maybeText.startsWith('box1:')) {
+                return decryptSecretboxBytesB64(maybeText, keyBytes);
+            }
+            if (payload.length <= 24) {
+                return new Uint8Array();
+            }
+            const nonce = payload.slice(0, 24);
+            const cipher = payload.slice(24);
+            const plain = window.nacl.secretbox.open(cipher, nonce, keyBytes);
+            if (!plain) {
+                throw new Error('Decriptazione fallita');
+            }
+            return plain;
+        }
+
+        function decryptSecretboxTextB64(encryptedBase64, keyBytes) {
+            return new TextDecoder().decode(decryptSecretboxBytesB64(encryptedBase64, keyBytes));
+        }
+
+        async function ensureNaclReady() {
+            if (window.nacl && typeof window.nacl.secretbox?.open === 'function') {
+                return;
+            }
+            throw new Error('Libreria crittografica locale non disponibile');
+        }
+
+        async function decryptMessagePage() {
+            if (!clientSecretKeyB64) {
+                return;
+            }
+            await ensureNaclReady();
+            const keyBytes = base64ToBytes(clientSecretKeyB64);
+            document.querySelectorAll('.mail-dec-field[data-enc-value]').forEach((node) => {
+                try {
+                    node.textContent = decryptSecretboxTextB64(node.getAttribute('data-enc-value') || '', keyBytes);
+                } catch (error) {
+                    node.textContent = '';
+                }
+            });
+            document.querySelectorAll('.mail-dec-body').forEach((node) => {
+                try {
+                    node.textContent = decryptSecretboxTextB64(node.getAttribute('data-enc-plain') || '', keyBytes);
+                } catch (error) {
+                    node.textContent = '';
+                }
+            });
+            document.querySelectorAll('.attachment-client-download').forEach((link) => {
+                link.onclick = async (event) => {
+                    event.preventDefault();
+                    const attachmentId = Number(link.getAttribute('data-attachment-id') || 0);
+                    if (attachmentId <= 0) {
+                        return;
+                    }
+                    const inline = link.getAttribute('data-inline') === '1' ? '1' : '0';
+                    const response = await fetch('download.php?id=' + attachmentId + '&cipher=1&inline=' + inline, {
+                        headers: { 'Accept': 'application/json' }
+                    });
+                    const payload = await response.json();
+                    if (!payload?.ok) {
+                        alert(payload?.error ? String(payload.error) : 'Download non disponibile');
+                        return;
+                    }
+                    const fileName = decryptSecretboxTextB64(String(payload.filename_encrypted || ''), keyBytes) || 'allegato.bin';
+                    const fileBytes = decryptSecretboxBytesB64(String(payload.content_encrypted || ''), keyBytes);
+                    const blob = new Blob([fileBytes], { type: String(payload.mime_type || 'application/octet-stream') });
+                    const url = URL.createObjectURL(blob);
+                    if (inline === '1') {
+                        window.open(url, '_blank', 'noopener');
+                        setTimeout(() => URL.revokeObjectURL(url), 5000);
+                        return;
+                    }
+                    const tmp = document.createElement('a');
+                    tmp.href = url;
+                    tmp.download = fileName;
+                    document.body.appendChild(tmp);
+                    tmp.click();
+                    tmp.remove();
+                    setTimeout(() => URL.revokeObjectURL(url), 5000);
+                };
+            });
+        }
+
+        decryptMessagePage();
     </script>
     <?php endif; ?>
 </body>
